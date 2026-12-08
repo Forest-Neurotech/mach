@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "mach-beamform"
-version = "0.2.1"  # Update via `uv version --bump`
+version = "0.3.0"  # Update via `uv version --bump`
 description = "Ultrafast GPU-accelerated beamforming kernel for ultrasound imaging"
 authors = [
     { name = "Charles Guan" },
