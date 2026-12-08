@@ -14,7 +14,7 @@ runs:
       uses: Jimver/cuda-toolkit@v0.2.34
       id: cuda-toolkit
       with:
-        cuda: 12.8.1
+        cuda: "13.0.0"
         sub-packages: '["nvcc", "nvrtc"]'
         non-cuda-sub-packages: '["libcurand", "libcublas"]'
         method: "network"
@@ -38,5 +38,5 @@ runs:
         CXX: g++
 
     - name: Check CuPy/CUDA installation
-      run: uv run --with cupy-cuda12x python -c 'import cupy; cupy.show_config()'
+      run: uv run --frozen python -c 'import cupy; cupy.show_config()'
       shell: bash

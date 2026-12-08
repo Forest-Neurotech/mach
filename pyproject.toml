@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "mach-beamform"
-version = "0.2.1"  # Update via `uv version --bump`
+version = "0.3.0"  # Update via `uv version --bump`
 description = "Ultrafast GPU-accelerated beamforming kernel for ultrasound imaging"
 authors = [
     { name = "Charles Guan" },
@@ -57,7 +57,7 @@ examples = [
 ]
 all = [
     "tqdm>=4.65.0",
-    "cupy-cuda12x>=14.0.0",  # for GPU-compounding. TODO: remove this dependency in the future
+    "cupy-cuda13x>=14.0.0",  # for GPU-compounding. TODO: remove this dependency in the future
     "mach-beamform[uff,vis,examples]",
 ]
 
@@ -95,7 +95,7 @@ build = [
 ]
 array = [
     "numpy>=2.0.2",
-    "cupy-cuda12x>=14.0.0",
+    "cupy-cuda13x>=14.0.0",
     "jax[cuda12]>=0.7.1",
 ]
 # Compare with other beamforming libraries
@@ -111,7 +111,7 @@ compare = [
     "matplotlib>=3.9.4",
     "pandas>=2.1.0",
     # moving data to GPU
-    "cupy-cuda12x>=14.0.0",
+    "cupy-cuda13x>=14.0.0",
 ]
 docs = [
     "ipykernel>=6.10",
@@ -250,4 +250,4 @@ build-verbosity = 1
 # Use a builder image that already includes CUDA
 # gcc version also needs to be compatible with the CUDA version
 # https://stackoverflow.com/a/46380601/8094659
-manylinux-x86_64-image = "sameli/manylinux_2_34_x86_64_cuda_12.8"
+manylinux-x86_64-image = "sameli/manylinux_2_34_x86_64_cuda_13.0"
