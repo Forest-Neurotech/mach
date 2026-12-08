@@ -56,7 +56,7 @@ Compile and test without installing the CUDA *toolkit* using our Docker developm
 
 **Prerequisites:**
 * Docker Engine with [nvidia-container-toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html)
-* CUDA-capable GPU with a driver that supports CUDA 13.0 or newer
+* CUDA-capable GPU with driver >= 13.0
 
 **Quick start:**
 
