@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "mach-beamform"
-version = "0.3.0"  # Update via `uv version --bump`
+version = "0.3.1"  # Update via `uv version --bump`
 description = "Ultrafast GPU-accelerated beamforming kernel for ultrasound imaging"
 authors = [
     { name = "Charles Guan" },
@@ -234,6 +234,10 @@ build = [
     "cp312-manylinux_x86_64",
     "cp313-manylinux_x86_64",
     "cp314-manylinux_x86_64",
+    "cp311-manylinux_aarch64",
+    "cp312-manylinux_aarch64",
+    "cp313-manylinux_aarch64",
+    "cp314-manylinux_aarch64",
 ]
 # we don't use build-isolation, so we need to install
 # build-requires explicitly.
@@ -247,7 +251,14 @@ build-frontend = { name = "build[uv]", args = ["--no-isolation"] }
 build-verbosity = 1
 
 [tool.cibuildwheel.linux]
-# Use a builder image that already includes CUDA
-# gcc version also needs to be compatible with the CUDA version
-# https://stackoverflow.com/a/46380601/8094659
-manylinux-x86_64-image = "sameli/manylinux_2_34_x86_64_cuda_13.0"
+# PyPA images, pinned by the cibuildwheel version
+manylinux-x86_64-image = "manylinux_2_34"
+manylinux-aarch64-image = "manylinux_2_34"
+# Install only the CUDA packages we compile against.
+# NVIDIA's repo for aarch64 servers is named "sbsa".
+before-all = [
+    "cuda_arch=$(uname -m | sed s/aarch64/sbsa/)",
+    "dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel9/$cuda_arch/cuda-rhel9.repo",
+    "dnf -y install cuda-nvcc-13-0 cuda-cudart-devel-13-0 cuda-cccl-13-0",
+]
+environment = { PATH = "/usr/local/cuda-13.0/bin:$PATH" }
