@@ -96,14 +96,14 @@ build = [
 array = [
     "numpy>=2.0.2",
     "cupy-cuda13x>=14.0.0",
-    "jax[cuda12]>=0.7.1",
+    "jax[cuda13]>=0.7.1",
 ]
 # Compare with other beamforming libraries
 compare = [
     "pymust>=0.1.8",
     # vbeam and its dependencies
     "vbeam>=1.0.10",
-    "jax[cuda12]>=0.7.1",
+    "jax[cuda13]>=0.7.1",
     "spekk>=1.0.9",
     # plotting
     "colorcet>=3.1.0",
