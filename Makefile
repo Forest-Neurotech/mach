@@ -84,13 +84,6 @@ benchmark: ## Runs benchmarking comparisons
 	@echo "🚀 Running benchmarking comparisons"
 	uv run --group test --group array --group compare pytest tests -v -s --benchmark-only --benchmark-histogram --benchmark-autosave --benchmark-save-data $(BENCHMARK_COMPARE_ARGS)
 
-.PHONY: profile
-profile: ## Runs Python test with simple profiling. Recommend using Nsight Compute or Nsight Systems for more detailed profiling.
-	@echo "Building with CUDA_PROFILE"
-	uv pip install --no-build-isolation -ve . -Ccmake.define.CMAKE_CUDA_FLAGS_INIT="-DCUDA_PROFILE"
-	@echo "🚀 Running tests"
-	uv run --group profile pyinstrument --timeline -m pytest tests/test_beamform.py -v -s --tile-total-frames 200
-
 .PHONY: docs
 docs: ## Build the documentation
 	@echo "🚀 Building documentation"

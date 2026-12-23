@@ -83,10 +83,6 @@ test = [
     "tqdm>=4.65.0",
     "xarray[io]>=2023.1.0",
 ]
-profile = [
-    "pyinstrument>=5.0.0",
-    {include-group = "test"}
-]
 build = [
     "scikit-build-core>=0.10",
     "nanobind>=3.0.1,<4",

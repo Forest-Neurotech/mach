@@ -32,42 +32,6 @@ enum class InterpolationType {
     Quadratic = 2         ///< Use quadratic interpolation
 };
 
-#ifdef CUDA_PROFILE
-#include <chrono>
-#include <string>
-
-/** @brief Get the current timestamp in milliseconds */
-double get_timestamp_ms() {
-    auto now = std::chrono::high_resolution_clock::now();
-    auto duration = now.time_since_epoch();
-    return std::chrono::duration<double, std::milli>(duration).count();
-}
-
-/** @brief Struct to track section timing */
-struct SectionTimer {
-    const char* name;
-    double start_time;
-    SectionTimer(const char* section_name) : name(section_name) {
-        start_time = get_timestamp_ms();
-        printf("TIMER_START: %s (%.3f ms)\n", name, start_time);
-    }
-    ~SectionTimer() {
-        double end_time = get_timestamp_ms();
-        double elapsed = end_time - start_time;
-        printf("TIMER_END: %s (%.3f ms, elapsed: %.3f ms)\n", name, end_time, elapsed);
-    }
-};
-
-// Macro that doesn't use C++11 features incompatible with CUDA
-#define TIME_SECTION(name) SectionTimer section_timer(name)
-#define TIME_FUNCTION() SectionTimer function_timer(__func__)
-
-#else
-// No-op implementations when profiling is disabled
-#define TIME_SECTION(name)
-#define TIME_FUNCTION()
-#endif
-
 #ifndef PI
 #define PI 3.14159265358979323846f
 #endif
@@ -786,10 +750,6 @@ void _beamform_impl(
     InterpolationType interp_type,
     cudaStream_t stream
 ) {
-#ifdef CUDA_PROFILE
-    TIME_FUNCTION();
-#endif
-
     // Check for potential overflow in sensor data indexing
     const uint64_t n_channel_data = static_cast<uint64_t>(n_receive_elements) * static_cast<uint64_t>(n_samples) * static_cast<uint64_t>(n_frames);
     if (n_channel_data > UINT32_MAX) {
@@ -833,13 +793,6 @@ void _beamform_impl(
     const int grid_z = (n_receive_elements + receive_elements_batch_size - 1) / receive_elements_batch_size;
     dim3 grid(grid_x, grid_y, grid_z);
 
-#ifdef CUDA_PROFILE
-    std::cout << "Grid dimensions: " << grid.x << " x " << grid.y << " x " << grid.z << " = "
-              << grid.x * grid.y * grid.z << " blocks, each handling "
-              << voxels_per_block << " voxels x " << receive_elements_batch_size
-              << " receive_elements" << std::endl;
-#endif
-
     // Check if our shared memory allocation will fit
     static constexpr int shared_mem_size = VOXELS_RECEIVE_ELEMENTS_BATCH_SIZE * sizeof(float2);
     int device_id;
@@ -847,28 +800,11 @@ void _beamform_impl(
     int max_shared_mem;
     checkCudaErrors(cudaDeviceGetAttribute(&max_shared_mem, cudaDevAttrMaxSharedMemoryPerBlock, device_id));
 
-#ifdef CUDA_PROFILE
-    std::cout << "Shared memory per block: " << shared_mem_size / 1024.0f << " KB" << std::endl;
-    std::cout << "Maximum shared memory available: " << max_shared_mem / 1024.0f << " KB" << std::endl;
-#endif
-
     if (shared_mem_size > max_shared_mem) {
         throw std::runtime_error("Error: Shared memory per block (" + std::to_string(shared_mem_size)
                   + " bytes) exceeds device limit (" + std::to_string(max_shared_mem)
                   + " bytes). Reducing DEFAULT_NUM_VOXELS_PER_BLOCK or DEFAULT_RECEIVE_ELEMENTS_BATCH_SIZE is required.");
     }
-
-#ifdef CUDA_PROFILE
-    cudaEvent_t start, stop;
-    {
-    TIME_SECTION("kernel_execution");
-
-    // Time the kernel execution with native CUDA events
-    // which only times the kernel execution, not the kernel launch
-    checkCudaErrors(cudaEventCreate(&start));
-    checkCudaErrors(cudaEventCreate(&stop));
-    checkCudaErrors(cudaEventRecord(start, stream));
-#endif
 
     // Process all voxels with the kernel
     // We use template compile-time specialization to handle the different cases
@@ -928,22 +864,6 @@ void _beamform_impl(
     }
     // Report launch errors without waiting for the kernel to finish.
     checkCudaErrors(cudaGetLastError());
-
-#ifdef CUDA_PROFILE
-    } // End of kernel_execution section
-
-    checkCudaErrors(cudaEventRecord(stop, stream));
-    checkCudaErrors(cudaEventSynchronize(stop));
-
-    // Calculate and print elapsed time
-    float milliseconds = 0;
-    checkCudaErrors(cudaEventElapsedTime(&milliseconds, start, stop));
-    std::cout << "Kernel execution time: " << milliseconds << " ms" << std::endl;
-
-    // Clean up timing events
-    checkCudaErrors(cudaEventDestroy(start));
-    checkCudaErrors(cudaEventDestroy(stop));
-#endif
 }
 
 /**
@@ -1089,10 +1009,6 @@ void beamform(
     InterpolationType interp_type,
     uintptr_t stream_handle
 ) {
-#ifdef CUDA_PROFILE
-    TIME_FUNCTION();
-#endif
-
     static_assert(std::is_same_v<DataType, float> || std::is_same_v<DataType, std::complex<float>>,
                   "DataType must be float (for RF data) or std::complex<float> (for I/Q data). "
                   "Other types like double/double2 or half/half2 would require kernel modifications.");
@@ -1174,10 +1090,6 @@ void beamform(
     std::optional<cuda::device_buffer<float>> d_unique_tx_arrivals_s;
     std::optional<cuda::device_buffer<DataType>> d_unique_out;
 
-#ifdef CUDA_PROFILE
-    {
-        TIME_SECTION("allocate_gpu_memory_and_copy_cpu_arrays_to_gpu");
-#endif
     // Allocate memory only for CPU arrays
     if (channel_data.device_type() == nb::device::cpu::value) {
         d_unique_channel_data = cuda::make_buffer<DataType>(stream_ref, pool, channel_data.size(), cuda::no_init);
@@ -1199,9 +1111,6 @@ void beamform(
         d_unique_out = cuda::make_buffer<DataType>(stream_ref, pool, out.size(), cuda::no_init);
         checkCudaErrors(cudaMemsetAsync(d_unique_out->data(), 0, out.nbytes(), stream));
     }
-#ifdef CUDA_PROFILE
-    }
-#endif
 
     // If the array was manually copied to GPU device memory, use the device memory pointer
     // else use the nanobind array data, which was already on GPU device memory
@@ -1210,10 +1119,6 @@ void beamform(
     const float3* d_scan_coords_m = d_unique_scan_coords_m ? d_unique_scan_coords_m->data() : reinterpret_cast<const float3*>(scan_coords_m.data());
     const float* d_tx_arrivals_s = d_unique_tx_arrivals_s ? d_unique_tx_arrivals_s->data() : tx_wave_arrivals_s.data();
     DataType* d_out = d_unique_out ? d_unique_out->data() : out.data();
-#ifdef CUDA_PROFILE
-    {
-        TIME_SECTION("call_beamform_impl");
-#endif
     if constexpr (std::is_same_v<DataType, std::complex<float>>) {
         _beamform_impl<float2>(
             reinterpret_cast<const float2*>(d_channel_data),
@@ -1255,24 +1160,14 @@ void beamform(
             stream
         );
     }
-#ifdef CUDA_PROFILE
-    }
-#endif
 
     // Copy results back to CPU if needed
-#ifdef CUDA_PROFILE
-    {
-        TIME_SECTION("coy_gpu_result_to_cpu");
-#endif
     if (out.device_type() == nb::device::cpu::value) {
         checkCudaErrors(cudaMemcpyAsync(out.data(), d_out, out.nbytes(), cudaMemcpyDeviceToHost, stream));
     }
     // Wait so CPU inputs (including temporaries from the Python wrapper) may be freed
     // and a CPU output is complete when the call returns.
     checkCudaErrors(cudaStreamSynchronize(stream));
-#ifdef CUDA_PROFILE
-    }
-#endif
 }
 
 NB_MODULE(_cuda_impl, m) {
