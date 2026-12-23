@@ -171,14 +171,17 @@ def test_beamform_output_is_ordered_on_stream(complex_input, initial_output):
         cp.testing.assert_allclose(power, cp.sum(cp.abs(expected) ** 2, axis=-1), rtol=1e-5, atol=1e-6)
 
 
-@pytest.mark.parametrize("stream_arg", ["current", "object", "int"])
+@pytest.mark.parametrize("stream_arg", ["default", "object", "int", "other"])
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
-def test_beamform_waits_for_work_on_side_stream(stream_arg, dtype):
-    """beamform must run on the requested non-blocking stream, after earlier work on it.
+def test_beamform_waits_for_work_on_current_stream(stream_arg, dtype):
+    """beamform must run after work queued on the arrays' current stream, without blocking.
 
-    The input is written on a busy non-blocking stream. If Mach launched on the
-    default stream instead, it would read the input before the write (all zeros).
-    float64 input also checks that the dtype conversion runs on the same stream.
+    The input is written on a busy non-blocking stream, the current CuPy stream.
+    The kernel must run after that write, whichever stream it launches on: the
+    default stream, that stream (as an object or int handle), or another
+    non-blocking stream. The "other" case needs the DLPack stream handshake:
+    without it the kernel would read the input before the write (all zeros).
+    float64 input also checks that the dtype conversion is ordered after the write.
     """
     cp = pytest.importorskip("cupy")
     source, coords, grid, arrivals = make_stream_test_data(cp, getattr(cp, dtype))
@@ -187,6 +190,9 @@ def test_beamform_waits_for_work_on_side_stream(stream_arg, dtype):
     assert bool(cp.any(expected != 0))
 
     side = cp.cuda.Stream(non_blocking=True)
+    other = cp.cuda.Stream(non_blocking=True)
+    launch = {"default": cp.cuda.Stream.null, "object": side, "int": side, "other": other}[stream_arg]
+    stream = {"default": None, "object": side, "int": side.ptr, "other": other}[stream_arg]
     channel_data = cp.zeros_like(source)
     out = cp.zeros_like(expected)
     cp.cuda.Device().synchronize()
@@ -194,17 +200,27 @@ def test_beamform_waits_for_work_on_side_stream(stream_arg, dtype):
     with side:
         hold_stream(cp, side)
         channel_data[...] = source
-    if stream_arg == "current":
-        with side:
-            beamform(channel_data, coords, grid, arrivals, out=out, **STREAM_TEST_KWARGS)
-    else:
-        stream = side if stream_arg == "object" else side.ptr
         beamform(channel_data, coords, grid, arrivals, out=out, stream=stream, **STREAM_TEST_KWARGS)
 
-    # beamform returned while the stream was still busy, so it did not block.
+    # beamform returned while the input was still being written, so it did not block.
     assert not side.done
-    side.synchronize()
+    launch.synchronize()
     cp.testing.assert_allclose(out, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_beamform_gpu_arrays_with_scalar_needing_conversion():
+    """GPU arrays still import when nanobind retries overloads with implicit conversions.
+
+    1.7 is not exactly representable as a C++ float, so nanobind rejects it on its first,
+    no-conversion pass, after it has already imported the arrays once.
+    """
+    cp = pytest.importorskip("cupy")
+    channel_data, coords, grid, arrivals = make_stream_test_data(cp, cp.float32)
+    kwargs = {**STREAM_TEST_KWARGS, "f_number": 1.7}
+    result = beamform(channel_data, coords, grid, arrivals, **kwargs)
+    expected = beamform(channel_data.get(), coords.get(), grid.get(), arrivals.get(), **kwargs)
+    cp.cuda.Stream.null.synchronize()
+    np.testing.assert_allclose(result.get(), expected, rtol=1e-5, atol=1e-6)
 
 
 def test_beamform_with_cpu_arrays_waits_for_stream():
@@ -221,7 +237,7 @@ def test_beamform_with_cpu_arrays_waits_for_stream():
     with side:
         hold_stream(cp, side)
         channel_data[...] = source
-    beamform(channel_data, coords.get(), grid.get(), arrivals.get(), out=out, stream=side, **STREAM_TEST_KWARGS)
+        beamform(channel_data, coords.get(), grid.get(), arrivals.get(), out=out, stream=side, **STREAM_TEST_KWARGS)
 
     assert side.done
     np.testing.assert_allclose(out, expected.get(), rtol=1e-5, atol=1e-6)
