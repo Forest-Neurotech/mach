@@ -32,7 +32,7 @@ ENV LD_LIBRARY_PATH="${CUDA_HOME}/lib64:${LD_LIBRARY_PATH}"
 ENV UV_LINK_MODE=copy
 
 # Shared flags for uv sync: install all optional extras but exclude heavy dev-dependencies
-ENV UV_SYNC_FLAGS="--frozen --all-extras --no-dev --no-group test --no-group profile --no-group build --no-group array --no-group compare --no-group docs"
+ENV UV_SYNC_FLAGS="--frozen --all-extras --no-dev --no-group test --no-group build --no-group array --no-group compare --no-group docs"
 
 # Set working directory
 WORKDIR /workspace
