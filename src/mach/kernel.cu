@@ -1265,7 +1265,7 @@ NB_MODULE(_cuda_impl, m) {
     checkComputeCapability();
 
     // CCCL reports allocation failure as cuda::cuda_error (a std::runtime_error);
-    // surface out-of-memory as MemoryError, as the previous Thrust allocator did and as CuPy does.
+    // surface out-of-memory as MemoryError.
     // Other CUDA errors keep nanobind's default mapping to RuntimeError.
     nb::register_exception_translator([](const std::exception_ptr& p, void*) {
         try {
