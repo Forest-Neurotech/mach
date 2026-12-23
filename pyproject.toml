@@ -259,6 +259,6 @@ manylinux-aarch64-image = "manylinux_2_34"
 before-all = [
     "cuda_arch=$(uname -m | sed s/aarch64/sbsa/)",
     "dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel9/$cuda_arch/cuda-rhel9.repo",
-    "dnf -y install cuda-nvcc-13-0 cuda-cudart-devel-13-0 cuda-cccl-13-0",
+    "dnf -y install cuda-nvcc-13-2 cuda-cudart-devel-13-2 cuda-cccl-13-2",
 ]
-environment = { PATH = "/usr/local/cuda-13.0/bin:$PATH" }
+environment = { PATH = "/usr/local/cuda-13.2/bin:$PATH" }

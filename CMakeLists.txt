@@ -57,7 +57,10 @@ set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --generate-line-info")
 # cubin matches the device, and it requires a driver at least as new as the
 # build toolkit.
 # https://developer.nvidia.com/cuda/gpus
-set(CMAKE_CUDA_ARCHITECTURES 75 80 86 89 90 120)
+# A cubin also runs on later GPUs with the same major version (sm_100 -> sm_103,
+# sm_120 -> sm_121), which keeps every supported GPU on native code and lets
+# users run any CUDA 13.x driver (minor version compatibility).
+set(CMAKE_CUDA_ARCHITECTURES 75 80 86 89 90 100 110 120)
 
 # nanobind requires GCC 8+
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -66,8 +69,8 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     endif()
 endif()
 
-# Check minimum CUDA compiler version (sm_120 cubins need 12.8)
-set(NVCC_MIN_VERSION 12.8)
+# Check minimum CUDA compiler version (cuda::buffer needs the CCCL 3.2+ bundled with 13.2)
+set(NVCC_MIN_VERSION 13.2)
 if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS ${NVCC_MIN_VERSION})
     message(FATAL_ERROR "NVCC (CUDA compiler) version must be at least ${NVCC_MIN_VERSION}!")
 endif()
@@ -107,6 +110,12 @@ target_compile_definitions(_cuda_impl PRIVATE
     NVCC_MAJOR=${NVCC_MAJOR}
     NVCC_MINOR=${NVCC_MINOR}
 )
+
+# Pass the GPU architectures with native cubins to the driver compatibility check,
+# as one space-separated string: target_compile_definitions splits CMake lists on ";"
+# and nvcc splits -D values on ",".
+string(REPLACE ";" " " MACH_CUDA_SASS_ARCHS "${CMAKE_CUDA_ARCHITECTURES}")
+target_compile_definitions(_cuda_impl PRIVATE MACH_CUDA_SASS_ARCHS="${MACH_CUDA_SASS_ARCHS}")
 
 # install the CUDA module
 install(TARGETS _cuda_impl LIBRARY DESTINATION ${SKBUILD_PROJECT_NAME})
