@@ -331,7 +331,7 @@ def _stream_handle(stream: Any, gpu_array: Any) -> int:
 
             return cp.cuda.get_current_stream().ptr
         if is_torch_array(gpu_array):
-            import torch
+            import torch  # ty: ignore[unresolved-import]
 
             return torch.cuda.current_stream(gpu_array.device).cuda_stream
         return 0
@@ -356,7 +356,7 @@ def _use_stream(gpu_array: Any, stream: Any, handle: int) -> Iterator[None]:
         with cp.cuda.ExternalStream(handle):
             yield
     elif is_torch_array(gpu_array):
-        import torch
+        import torch  # ty: ignore[unresolved-import]
 
         with torch.cuda.stream(torch.cuda.ExternalStream(handle, device=gpu_array.device)):
             yield

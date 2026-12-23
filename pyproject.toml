@@ -131,6 +131,8 @@ known_first_party = [
 extend_exclude = [
     "docs"
 ]
+# PyTorch is optional: kernel.py imports it only when given torch tensors.
+per_rule_ignores = { DEP001 = ["torch"] }
 
 [tool.deptry.package_module_name_map]
 array-api-compat = "array_api_compat"
