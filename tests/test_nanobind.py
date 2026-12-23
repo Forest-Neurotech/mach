@@ -227,34 +227,6 @@ def test_beamform_with_cpu_arrays_waits_for_stream():
     np.testing.assert_allclose(out, expected.get(), rtol=1e-5, atol=1e-6)
 
 
-@pytest.mark.parametrize("use_context", [False, True])
-def test_beamform_on_torch_side_stream(use_context):
-    torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available():
-        pytest.skip("requires CUDA PyTorch")
-    cp = pytest.importorskip("cupy")
-    source, coords, grid, arrivals = (torch.from_dlpack(array) for array in make_stream_test_data(cp, cp.float32))
-    expected = beamform(source, coords, grid, arrivals, **STREAM_TEST_KWARGS)
-    torch.cuda.synchronize()
-    assert bool(torch.any(expected != 0))
-
-    side = torch.cuda.Stream()
-    channel_data = torch.zeros_like(source)
-    out = torch.zeros_like(expected)
-    torch.cuda.synchronize()
-    with torch.cuda.stream(side):
-        hold_stream(cp, cp.cuda.ExternalStream(side.cuda_stream))
-        channel_data.copy_(source)
-        if use_context:
-            beamform(channel_data, coords, grid, arrivals, out=out, **STREAM_TEST_KWARGS)
-    if not use_context:
-        beamform(channel_data, coords, grid, arrivals, out=out, stream=side, **STREAM_TEST_KWARGS)
-
-    assert not side.query()
-    side.synchronize()
-    torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-6)
-
-
 def test_beamform_with_complex_data(xp, test_data):
     """Test beamforming with complex data."""
     _, rf_complex, coords, grid, idt_matrix, nframes, _, _, n_scan_points = test_data

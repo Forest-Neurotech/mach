@@ -863,8 +863,8 @@ void _beamform_impl(
     {
     TIME_SECTION("kernel_execution");
 
-    // Native CUDA events time GPU execution rather than host launch overhead.
-    // Profiling builds wait for the stop event, so they run synchronously.
+    // Time the kernel execution with native CUDA events
+    // which only times the kernel execution, not the kernel launch
     checkCudaErrors(cudaEventCreate(&start));
     checkCudaErrors(cudaEventCreate(&stop));
     checkCudaErrors(cudaEventRecord(start, stream));
@@ -940,6 +940,7 @@ void _beamform_impl(
     checkCudaErrors(cudaEventElapsedTime(&milliseconds, start, stop));
     std::cout << "Kernel execution time: " << milliseconds << " ms" << std::endl;
 
+    // Clean up timing events
     checkCudaErrors(cudaEventDestroy(start));
     checkCudaErrors(cudaEventDestroy(stop));
 #endif

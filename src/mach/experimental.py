@@ -1,8 +1,7 @@
 """The specific function arguments / names (API) are experimental and may change."""
 
-from contextlib import nullcontext
 from enum import Enum
-from typing import Any, cast
+from typing import cast
 
 from jaxtyping import Num, Real
 
@@ -34,7 +33,6 @@ def beamform(
     sound_speed_m_s: float,
     modulation_freq_hz: float | None = None,
     tukey_alpha: float = 0.5,
-    stream: Any = None,
 ) -> Num[Array, "n_points n_frames"]:
     """Wrapper around kernel.beamform that includes coherent compounding.
 
@@ -68,7 +66,6 @@ def beamform(
     # Because we accumulate, we need to ensure the output array is on the GPU
     # so it accumulates in place
     out_orig = out
-    temp_stream: Any = nullcontext()
     if out_orig.__dlpack_device__()[0] != DLPackDevice.CUDA:
         try:
             import cupy as cp
@@ -77,11 +74,7 @@ def beamform(
                 "cupy is currently required to allocate a GPU-compounding output array. Install with: pip install 'cupy-cuda13x>=14.0.0'"
             ) from err
 
-        # Keep the temporary output on the stream that the kernels use.
-        if stream is not None:
-            temp_stream = cp.cuda.ExternalStream(kernel._stream_handle(stream, None))
-        with temp_stream:
-            out = cp.zeros_like(out_orig)
+        out = cp.zeros_like(out_orig)
 
     # Compounding is: simply summing the beamform data into the same output array
     for transmit_idx in range(n_transmits):
@@ -101,7 +94,6 @@ def beamform(
             sound_speed_m_s=sound_speed_m_s,
             modulation_freq_hz=modulation_freq_hz,
             tukey_alpha=tukey_alpha,
-            stream=stream,
         )
 
     # Move the data back to the dedicated output array
@@ -110,8 +102,7 @@ def beamform(
 
         assert isinstance(out, cp.ndarray), "expected allocated output array to be a cupy array"
 
-        with temp_stream:
-            out_orig[:] = out.get()
+        out_orig[:] = out.get()
         return out_orig
 
     return cast(Array, out)

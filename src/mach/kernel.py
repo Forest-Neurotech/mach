@@ -81,8 +81,6 @@ def beamform(  # noqa: C901
         out:
             Optional output array with shape (n_scan, nframes).
             Must match input type: complex64 for I/Q, float32 for RF.
-            Beamforming accumulates into a CUDA output. Zero it before the call
-            for a fresh result. If omitted, Mach allocates a zeroed output.
         rx_start_s:
             Receive start time offset in seconds. This corresponds to t0 in the literature
             (biomecardio.com/publis/ultrasonics21.pdf) - the time when the 0th sample
@@ -111,8 +109,8 @@ def beamform(  # noqa: C901
             - InterpolationType.Quadratic: Quadratic interpolation (higher quality, slower)
 
         stream:
-            CUDA stream to run on. Accepts a CuPy or PyTorch stream, any object
-            with ``__cuda_stream__``, or a raw ``cudaStream_t`` handle as an int.
+            CUDA stream to run on: any object with ``__cuda_stream__`` (such as a
+            CuPy or PyTorch stream), or a raw ``cudaStream_t`` handle as an int.
             Defaults to the current CuPy or PyTorch stream of ``channel_data``
             (or of ``out``, if only the output is a CuPy or PyTorch array),
             and otherwise to the legacy default stream (0).
@@ -343,9 +341,6 @@ def _stream_handle(stream: Any, gpu_array: Any) -> int:
         # CUDA stream protocol, implemented by CuPy, PyTorch, and cuda.core: returns (version, handle).
         _, handle = stream.__cuda_stream__()
         return int(handle)
-    for attribute in ("ptr", "cuda_stream"):  # Older CuPy and PyTorch releases
-        if isinstance(getattr(stream, attribute, None), int):
-            return getattr(stream, attribute)
     raise TypeError(f"stream must be a CUDA stream object or an int handle, got {type(stream)}")
 
 
