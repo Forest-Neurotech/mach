@@ -323,7 +323,7 @@ def test_beamform_numpy_inputs_in_fresh_process():
         assert out.shape == (8, 2), out.shape
         """
     )
-    # Runs this interpreter on the constant script above
+    # S603 is a documented false positive (ruff#4045): the arguments are this interpreter and a constant script
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)  # noqa: S603
     assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
 
