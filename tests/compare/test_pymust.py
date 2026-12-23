@@ -291,6 +291,8 @@ def test_mach(benchmark, benchmark_data, pymust_das_matrix, output_dir):
             modulation_freq_hz=modulation_freq_hz,
             tukey_alpha=0.0,
         )
+        # beamform returns before the GPU finishes; wait so the benchmark times the kernel.
+        cp.cuda.get_current_stream().synchronize()
         return result
 
     # Run GPU beamforming with benchmark timing (or just run normally if benchmarking disabled)

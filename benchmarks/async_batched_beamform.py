@@ -1,4 +1,4 @@
-"""Compare synchronous and asynchronous Mach with one or two device slots.
+"""Compare waiting after each Mach call with not waiting, using one or two device slots.
 
 Run with CuPy and PyMUST installed:
     python benchmarks/async_batched_beamform.py --output async-benchmark.json
@@ -28,7 +28,10 @@ PYMUST_GRID_POINTS_PER_AXIS = 251
 
 
 def run_batches(batches, geometry, slots, synchronize, *, capture=False):
-    """Copy from pinned host buffers, beamform, and reduce on the default stream."""
+    """Copy from pinned host buffers, beamform, and reduce on the default stream.
+
+    With ``synchronize``, wait for the stream after each beamform call, as Mach did before 0.4.
+    """
     compute = cp.cuda.Stream.null
     copy = cp.cuda.Stream(non_blocking=True)
     device = [cp.empty(batches[0].shape, dtype=batches[0].dtype) for _ in range(slots)]
@@ -67,7 +70,9 @@ def run_batches(batches, geometry, slots, synchronize, *, capture=False):
             compute.wait_event(copied[index])
             out = outputs[slot]
             out.fill(0)
-            result = beamform(device[slot], out=out, synchronize=synchronize, **geometry)
+            result = beamform(device[slot], out=out, **geometry)
+            if synchronize:
+                compute.synchronize()
             cp.sum(cp.abs(result) ** 2, axis=-1, out=powers[slot])
             if snapshots is not None:
                 cp.copyto(snapshots[index], result)

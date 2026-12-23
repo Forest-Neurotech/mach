@@ -1,8 +1,10 @@
 """Python bindings and wrapper for the CUDA kernel."""
 
-from typing import cast
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any, cast
 
-from array_api_compat import is_writeable_array
+from array_api_compat import is_cupy_array, is_torch_array, is_writeable_array
 from jaxtyping import Num, Real
 
 from mach._array_api import Array, array_namespace
@@ -33,7 +35,7 @@ def beamform(  # noqa: C901
     modulation_freq_hz: float | None = None,
     tukey_alpha: float = 0.5,
     interp_type: InterpolationType = InterpolationType.Linear,
-    synchronize: bool = True,
+    stream: Any = None,
 ) -> Array:
     """CUDA ultrasound beamforming with automatic GPU/CPU dispatch.
 
@@ -54,6 +56,8 @@ def beamform(  # noqa: C901
     but it adds about 0.1ms overhead (on AMD Ryzen Threadripper Pro).
     If your inputs are properly shaped/typed, or you are okay reading nanobind's
     slightly-confusing type-check error messages, you can use `nb_beamform` directly.
+    `nb_beamform` launches on its ``stream`` argument, an int handle that defaults to 0
+    (the legacy default stream), rather than the current CuPy or PyTorch stream.
 
     Args:
         channel_data:
@@ -106,13 +110,20 @@ def beamform(  # noqa: C901
             - InterpolationType.Linear: Linear interpolation (default, good balance)
             - InterpolationType.Quadratic: Quadratic interpolation (higher quality, slower)
 
-        synchronize:
-            Wait for GPU completion (default). With False, use contiguous arrays
-            of the expected dtypes on the current CUDA device. Order input writes,
-            output initialization, and consumers relative to the kernel on CUDA's
-            default stream. If Mach allocates out, call from the default stream.
-            Keep buffers alive and delay reuse until their last GPU use. Output
-            storage must be separate from inputs.
+        stream:
+            CUDA stream to run on. Accepts a CuPy or PyTorch stream, any object
+            with ``__cuda_stream__``, or a raw ``cudaStream_t`` handle as an int.
+            Defaults to the current CuPy or PyTorch stream of ``channel_data``
+            (or of ``out``, if only the output is a CuPy or PyTorch array),
+            and otherwise to the legacy default stream (0).
+
+            If every array is on the GPU, ``beamform`` returns as soon as the work
+            is queued, like a CuPy or PyTorch operation. Later work on the same
+            stream, such as ``out.get()`` or ``tensor.cpu()``, waits for it. Call
+            ``stream.synchronize()`` before timing the call or using ``out`` from
+            another stream. Keep the input arrays alive until the work finishes.
+            If any array is on the CPU, ``beamform`` waits for the stream before
+            returning.
 
     Returns:
         Beamformed data with shape (n_scan, nframes).
@@ -235,80 +246,124 @@ def beamform(  # noqa: C901
     if out is not None and not hasattr(out, "__dlpack_device__"):
         raise TypeError("Array 'out' does not support DLPack protocol")
 
-    if not synchronize:
-        # Reject inputs that would otherwise need temporary casts or copies.
-        is_iq = channel_data.dtype in (xp_data.complex64, xp_data.complex128)
-        channel_dtype = xp_data.complex64 if is_iq else xp_data.float32
-        for array, dtype, name in (
-            (channel_data, channel_dtype, "channel_data"),
-            (rx_coords_m, xp_coords.float32, "rx_coords_m"),
-            (scan_coords_m, xp_grid.float32, "scan_coords_m"),
-            (tx_wave_arrivals_s, xp_idt.float32, "tx_wave_arrivals_s"),
-        ):
-            if array.dtype != dtype or not is_contiguous(cast(Array, array)):
-                raise ValueError(f"synchronize=False requires contiguous {name} with dtype {dtype}.")
+    gpu_array = _first_gpu_array(channel_data, out)
+    stream_handle = _stream_handle(stream, gpu_array)
 
-    # Ensure float32 dtype for coordinate arrays
-    rx_coords_m = xp_coords.astype(rx_coords_m, xp_coords.float32, copy=False)
-    scan_coords_m = xp_grid.astype(scan_coords_m, xp_grid.float32, copy=False)
-    tx_wave_arrivals_s = xp_idt.astype(tx_wave_arrivals_s, xp_idt.float32, copy=False)
+    # Queue dtype and layout conversions on the kernel's stream.
+    with _use_stream(gpu_array, stream, stream_handle):
+        # Ensure float32 dtype for coordinate arrays
+        rx_coords_m = xp_coords.astype(rx_coords_m, xp_coords.float32, copy=False)
+        scan_coords_m = xp_grid.astype(scan_coords_m, xp_grid.float32, copy=False)
+        tx_wave_arrivals_s = xp_idt.astype(tx_wave_arrivals_s, xp_idt.float32, copy=False)
 
-    nframes = channel_data.shape[2]
-    n_scan = scan_coords_m.shape[0]
+        nframes = channel_data.shape[2]
+        n_scan = scan_coords_m.shape[0]
 
-    # Determine data type and prepare sensor data
-    is_complex = (channel_data.dtype == xp_data.complex64) or (channel_data.dtype == xp_data.complex128)
-    if is_complex:
-        channel_data = xp_data.astype(channel_data, xp_data.complex64, copy=False)
-        output_dtype = xp_data.complex64
-        if modulation_freq_hz is None:
-            raise ValueError(
-                "modulation_freq_hz is required for complex phase-correction. set it to 0 if no demodulation was used."
-            )
-    else:
-        channel_data = xp_data.astype(channel_data, xp_data.float32, copy=False)
-        output_dtype = xp_data.float32
-        if modulation_freq_hz is None:
-            modulation_freq_hz = 0.0
+        # Determine data type and prepare sensor data
+        is_complex = (channel_data.dtype == xp_data.complex64) or (channel_data.dtype == xp_data.complex128)
+        if is_complex:
+            channel_data = xp_data.astype(channel_data, xp_data.complex64, copy=False)
+            output_dtype = xp_data.complex64
+            if modulation_freq_hz is None:
+                raise ValueError(
+                    "modulation_freq_hz is required for complex phase-correction. set it to 0 if no demodulation was used."
+                )
+        else:
+            channel_data = xp_data.astype(channel_data, xp_data.float32, copy=False)
+            output_dtype = xp_data.float32
+            if modulation_freq_hz is None:
+                modulation_freq_hz = 0.0
 
-    # Check for contiguous arrays in libraries that support it
-    channel_data = try_contiguous(channel_data)
-    rx_coords_m = try_contiguous(rx_coords_m)
-    scan_coords_m = try_contiguous(scan_coords_m)
-    tx_wave_arrivals_s = try_contiguous(tx_wave_arrivals_s)
+        # Check for contiguous arrays in libraries that support it
+        channel_data = try_contiguous(channel_data)
+        rx_coords_m = try_contiguous(rx_coords_m)
+        scan_coords_m = try_contiguous(scan_coords_m)
+        tx_wave_arrivals_s = try_contiguous(tx_wave_arrivals_s)
 
-    if out is None:
-        out = xp_data.zeros((n_scan, nframes), dtype=output_dtype)
-    else:
-        # Validate output array dtype matches input
-        expected_dtype = xp_data.complex64 if is_complex else xp_data.float32
-        if out.dtype != expected_dtype:
-            raise ValueError(f"Output array dtype {out.dtype} doesn't match expected {expected_dtype}")
+        if out is None:
+            out = xp_data.zeros((n_scan, nframes), dtype=output_dtype)
+        else:
+            # Validate output array dtype matches input
+            expected_dtype = xp_data.complex64 if is_complex else xp_data.float32
+            if out.dtype != expected_dtype:
+                raise ValueError(f"Output array dtype {out.dtype} doesn't match expected {expected_dtype}")
 
-    if not is_writeable_array(out):
-        raise ValueError("Output array `out` is not writable. Try using cupy or pytorch for the output array.")
-    if not is_contiguous(cast(Array, out)):
-        raise ValueError("Output array `out` must be contiguous.")
+        if not is_writeable_array(out):
+            raise ValueError("Output array `out` is not writable. Try using cupy or pytorch for the output array.")
+        if not is_contiguous(cast(Array, out)):
+            raise ValueError("Output array `out` must be contiguous.")
 
-    assert modulation_freq_hz is not None
+        assert modulation_freq_hz is not None
 
-    # Nanobind's generated stub types these args as NumPy `ArrayLike`,
-    # but we intentionally pass broader DLPack-compatible arrays (NumPy/CuPy/JAX/custom),
-    # so we ignore the type error from nanobind's generated stub.
-    nb_beamform(  # ty: ignore[no-matching-overload]
-        channel_data=channel_data,
-        rx_coords_m=rx_coords_m,
-        scan_coords_m=scan_coords_m,
-        tx_wave_arrivals_s=tx_wave_arrivals_s,
-        out=out,
-        f_number=f_number,
-        rx_start_s=rx_start_s,
-        sampling_freq_hz=sampling_freq_hz,
-        sound_speed_m_s=sound_speed_m_s,
-        modulation_freq_hz=modulation_freq_hz,
-        tukey_alpha=tukey_alpha,
-        interp_type=interp_type,
-        synchronize=synchronize,
-    )
+        # Nanobind's generated stub types these args as NumPy `ArrayLike`,
+        # but we intentionally pass broader DLPack-compatible arrays (NumPy/CuPy/JAX/custom),
+        # so we ignore the type error from nanobind's generated stub.
+        nb_beamform(  # ty: ignore[no-matching-overload]
+            channel_data=channel_data,
+            rx_coords_m=rx_coords_m,
+            scan_coords_m=scan_coords_m,
+            tx_wave_arrivals_s=tx_wave_arrivals_s,
+            out=out,
+            f_number=f_number,
+            rx_start_s=rx_start_s,
+            sampling_freq_hz=sampling_freq_hz,
+            sound_speed_m_s=sound_speed_m_s,
+            modulation_freq_hz=modulation_freq_hz,
+            tukey_alpha=tukey_alpha,
+            interp_type=interp_type,
+            stream=stream_handle,
+        )
 
     return cast(Array, out)
+
+
+def _first_gpu_array(*arrays: Any) -> Any:
+    """Return the first CuPy or CUDA PyTorch array, whose library tracks a current stream."""
+    for array in arrays:
+        if is_cupy_array(array) or (is_torch_array(array) and array.is_cuda):
+            return array
+    return None
+
+
+def _stream_handle(stream: Any, gpu_array: Any) -> int:
+    """Return the ``cudaStream_t`` handle to launch on, as an int."""
+    if stream is None:
+        if is_cupy_array(gpu_array):
+            import cupy as cp
+
+            return cp.cuda.get_current_stream().ptr
+        if is_torch_array(gpu_array):
+            import torch
+
+            return torch.cuda.current_stream(gpu_array.device).cuda_stream
+        return 0
+    if isinstance(stream, int) and not isinstance(stream, bool):
+        return stream
+    if hasattr(stream, "__cuda_stream__"):
+        # CUDA stream protocol, implemented by CuPy, PyTorch, and cuda.core: returns (version, handle).
+        _, handle = stream.__cuda_stream__()
+        return int(handle)
+    for attribute in ("ptr", "cuda_stream"):  # Older CuPy and PyTorch releases
+        if isinstance(getattr(stream, attribute, None), int):
+            return getattr(stream, attribute)
+    raise TypeError(f"stream must be a CUDA stream object or an int handle, got {type(stream)}")
+
+
+@contextmanager
+def _use_stream(gpu_array: Any, stream: Any, handle: int) -> Iterator[None]:
+    """Make ``handle`` the current CuPy or PyTorch stream, so temporary arrays follow the same order."""
+    if stream is None:
+        # Already the current stream.
+        yield
+    elif is_cupy_array(gpu_array):
+        import cupy as cp
+
+        with cp.cuda.ExternalStream(handle):
+            yield
+    elif is_torch_array(gpu_array):
+        import torch
+
+        with torch.cuda.stream(torch.cuda.ExternalStream(handle, device=gpu_array.device)):
+            yield
+    else:
+        yield
