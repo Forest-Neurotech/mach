@@ -1150,6 +1150,10 @@ void beamform(
     const cuda::stream_ref stream{cudaStream_t{nullptr}};
     int device_id = 0;
     checkCudaErrors(cudaGetDevice(&device_id));
+    // CCCL allocates through the driver API, which needs a current context. If this is the
+    // process's first CUDA call (e.g. NumPy-only inputs), none exists yet; since CUDA 12,
+    // cudaSetDevice initializes the device's primary context and makes it current.
+    checkCudaErrors(cudaSetDevice(device_id));
     auto pool = cuda::device_default_memory_pool(cuda::device_ref{device_id});  // non-owning ref
 
     std::optional<cuda::device_buffer<DataType>> d_unique_channel_data;
