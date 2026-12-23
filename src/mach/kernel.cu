@@ -10,12 +10,7 @@
 #include <sstream>
 #include <string>
 
-// cuda::buffer (RAII, stream-ordered device memory) needs CCCL >= 3.2 at compile time
-// (bundled with CUDA 13.2+). CCCL is header-only, so nothing extra is needed at runtime.
-#include <cuda/std/version>
-#if !defined(CCCL_VERSION) || CCCL_VERSION < 3002000
-#error "mach requires CCCL >= 3.2 to compile: use the CUDA 13.2+ toolkit, or put CCCL >= 3.2 on the include path"
-#endif
+// cuda::buffer (RAII, stream-ordered device memory) needs CCCL >= 3.2, bundled with nvcc 13.2+
 #include <cuda/buffer>
 #include <cuda/devices>
 #include <cuda/memory_pool>

@@ -69,9 +69,8 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     endif()
 endif()
 
-# Check minimum CUDA compiler version (sm_110 cubins need 13.0).
-# kernel.cu also requires CCCL >= 3.2 (bundled with CUDA 13.2+).
-set(NVCC_MIN_VERSION 13.0)
+# Check minimum CUDA compiler version (cuda::buffer needs the CCCL 3.2+ bundled with 13.2)
+set(NVCC_MIN_VERSION 13.2)
 if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS ${NVCC_MIN_VERSION})
     message(FATAL_ERROR "NVCC (CUDA compiler) version must be at least ${NVCC_MIN_VERSION}!")
 endif()
@@ -112,10 +111,10 @@ target_compile_definitions(_cuda_impl PRIVATE
     NVCC_MINOR=${NVCC_MINOR}
 )
 
-# Pass the GPU architectures with native cubins (space-separated: nvcc splits -D values on commas),
-# for the driver compatibility check
-string(REGEX REPLACE "-(real|virtual)" "" MACH_CUDA_SASS_ARCHS "${CMAKE_CUDA_ARCHITECTURES}")
-string(REPLACE ";" " " MACH_CUDA_SASS_ARCHS "${MACH_CUDA_SASS_ARCHS}")
+# Pass the GPU architectures with native cubins to the driver compatibility check,
+# as one space-separated string: target_compile_definitions splits CMake lists on ";"
+# and nvcc splits -D values on ",".
+string(REPLACE ";" " " MACH_CUDA_SASS_ARCHS "${CMAKE_CUDA_ARCHITECTURES}")
 target_compile_definitions(_cuda_impl PRIVATE MACH_CUDA_SASS_ARCHS="${MACH_CUDA_SASS_ARCHS}")
 
 # install the CUDA module
