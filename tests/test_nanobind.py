@@ -4,6 +4,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import warnings
 from typing import Any
 
 import numpy as np
@@ -327,6 +328,24 @@ def test_beamform_numpy_inputs_in_fresh_process():
     # S603 is a documented false positive (ruff#4045): the arguments are this interpreter and a constant script
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)  # noqa: S603
     assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+
+
+def test_cpu_transfer_warning_as_error():
+    """With warnings turned into errors, the CPU-transfer warning is raised as itself."""
+    rf, _, coords, grid, idt_matrix, _, _, _, _ = create_test_data(np)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(UserWarning, match="CPU<->GPU memory transfers"):
+            beamform(
+                channel_data=rf,
+                rx_coords_m=coords,
+                scan_coords_m=grid,
+                tx_wave_arrivals_s=idt_matrix,
+                f_number=2.0,
+                rx_start_s=0.0,
+                sampling_freq_hz=1e6,
+                sound_speed_m_s=1500.0,
+            )
 
 
 # Spins until the host sets flag[0], or gives up after about timeout_us.

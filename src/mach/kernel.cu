@@ -1027,7 +1027,7 @@ void beamform(
             // Warning was converted to exception by warning filters - let it propagate
             // This respects Python's warning filter configuration (e.g., -W error)
             // https://docs.python.org/3/c-api/exceptions.html
-            return;
+            throw nb::python_error();
         }
     }
 
