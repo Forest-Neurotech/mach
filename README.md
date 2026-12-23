@@ -48,7 +48,7 @@ Build prerequisites:
 * `make`
 * `uv >= 0.9.7`
 * `gcc >= 8`
-* `nvcc >= 12.8`
+* `nvcc >= 13.2`
 
 ### Docker Development
 

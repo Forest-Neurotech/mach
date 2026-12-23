@@ -1,5 +1,8 @@
 """Tests for beamforming with Array API-compatible backends."""
 
+import subprocess
+import sys
+import textwrap
 from typing import Any
 
 import numpy as np
@@ -293,6 +296,36 @@ def test_data_shape_errors(xp, test_data):
             sound_speed_m_s=1500.0,
             modulation_freq_hz=5e6,
         )
+
+
+def test_beamform_numpy_inputs_in_fresh_process():
+    """beamform works when it makes the process's first CUDA call.
+
+    With NumPy-only inputs, beamform allocates device buffers before anything has created a CUDA
+    context. This must run in a fresh interpreter: earlier tests (and CuPy) already create one.
+    """
+    code = textwrap.dedent(
+        """
+        import numpy as np
+        from mach.kernel import beamform
+
+        rng = np.random.default_rng(0)
+        out = beamform(
+            channel_data=rng.normal(size=(4, 100, 2)).astype(np.float32),
+            rx_coords_m=rng.normal(size=(4, 3)).astype(np.float32),
+            scan_coords_m=rng.normal(size=(8, 3)).astype(np.float32),
+            tx_wave_arrivals_s=np.zeros(8, dtype=np.float32),
+            f_number=2.0,
+            rx_start_s=0.0,
+            sampling_freq_hz=1e6,
+            sound_speed_m_s=1500.0,
+        )
+        assert out.shape == (8, 2), out.shape
+        """
+    )
+    # S603 is a documented false positive (ruff#4045): the arguments are this interpreter and a constant script
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)  # noqa: S603
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
 
 
 def test_nvcc_version():
