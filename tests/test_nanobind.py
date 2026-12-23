@@ -4,7 +4,6 @@ import subprocess
 import sys
 import textwrap
 import threading
-import time
 from typing import Any
 
 import numpy as np
@@ -330,70 +329,71 @@ def test_beamform_numpy_inputs_in_fresh_process():
     assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
 
 
-def test_beamform_releases_gil():
-    """beamform releases the GIL during its CUDA work, so other Python threads keep running.
+# Spins until the host sets flag[0], or gives up after about timeout_us.
+# Then records in flag[1] whether the host set it in time.
+_WAIT_FOR_HOST_FLAG = r"""
+extern "C" __global__ void wait_for_host_flag(volatile int* flag, long long timeout_us) {
+    for (long long t = 0; t < timeout_us && flag[0] == 0; ++t) {
+        __nanosleep(1000);
+    }
+    flag[1] = flag[0];
+}
+"""
 
-    A ticker thread records the longest gap between its loop iterations. If beamform held the GIL
-    for the whole host<->device copy, kernel and synchronize, that gap would be about as long as
-    the call itself; with the GIL released it stays far shorter.
+
+def test_beamform_releases_gil():
+    """Other Python threads can run while beamform waits on the GPU.
+
+    A GPU kernel blocks the default stream until a host flag is set, so a NumPy-input beamform
+    cannot finish until a second Python thread sets that flag. Setting it needs the GIL: if
+    beamform held the GIL while blocked, the kernel would time out instead.
     """
-    rng = np.random.default_rng(0)
-    n_receive_elements, n_samples, n_frames, n_scan_points = 512, 2048, 32, 400_000
-    channel_data = rng.normal(size=(n_receive_elements, n_samples, n_frames)).astype(np.float32)
-    rx_coords_m = np.zeros((n_receive_elements, 3), dtype=np.float32)
-    rx_coords_m[:, 0] = np.linspace(-20e-3, 20e-3, n_receive_elements)
-    scan_coords_m = np.zeros((n_scan_points, 3), dtype=np.float32)
-    scan_coords_m[:, 0] = rng.uniform(-20e-3, 20e-3, n_scan_points)
-    scan_coords_m[:, 2] = rng.uniform(5e-3, 40e-3, n_scan_points)
-    tx_wave_arrivals_s = (scan_coords_m[:, 2] / 1540.0).astype(np.float32)
+    cp = pytest.importorskip("cupy")
+    rf, _, coords, grid, idt_matrix, n_frames, _, _, n_scan_points = create_test_data(np)
     out = np.empty((n_scan_points, n_frames), dtype=np.float32)
 
-    def run_beamform() -> float:
-        start = time.perf_counter()
+    def run_beamform() -> None:
         beamform(
-            channel_data=channel_data,
-            rx_coords_m=rx_coords_m,
-            scan_coords_m=scan_coords_m,
-            tx_wave_arrivals_s=tx_wave_arrivals_s,
+            channel_data=rf,
+            rx_coords_m=coords,
+            scan_coords_m=grid,
+            tx_wave_arrivals_s=idt_matrix,
             out=out,
-            f_number=0.5,
+            f_number=2.0,
             rx_start_s=0.0,
-            sampling_freq_hz=20e6,
-            sound_speed_m_s=1540.0,
-            tukey_alpha=0.0,
-            interp_type=InterpolationType.Quadratic,
+            sampling_freq_hz=1e6,
+            sound_speed_m_s=1500.0,
         )
-        return time.perf_counter() - start
 
-    run_beamform()  # warm up: CUDA context, module load and memory pool
+    run_beamform()  # warm up: CUDA context, module load and lazy imports
 
-    started = threading.Event()
-    stop = threading.Event()
-    max_gap_s = 0.0
+    # Pinned host memory: the kernel reads it while running (one address on the host and device under UVA)
+    flag_memory = cp.cuda.alloc_pinned_memory(2 * np.dtype(np.int32).itemsize)
+    flag = np.frombuffer(flag_memory, dtype=np.int32, count=2)
+    flag[:] = 0
+    wait_for_host_flag = cp.RawKernel(_WAIT_FOR_HOST_FLAG, "wait_for_host_flag")
 
-    def ticker() -> None:
-        nonlocal max_gap_s
-        previous = time.perf_counter()
-        started.set()
-        while not stop.is_set():
-            now = time.perf_counter()
-            max_gap_s = max(max_gap_s, now - previous)
-            previous = now
+    go = threading.Event()
 
-    thread = threading.Thread(target=ticker)
-    thread.start()
+    def set_flag() -> None:
+        go.wait()
+        flag[0] = 1
+
+    setter = threading.Thread(target=set_flag)
+    setter.start()
+    switch_interval_s = sys.getswitchinterval()
+    # Hand over the GIL only when a thread releases it, so the setter cannot run before beamform blocks
+    sys.setswitchinterval(1000.0)
     try:
-        started.wait()
-        duration_s = run_beamform()
+        wait_for_host_flag((1,), (1,), (np.uint64(flag_memory.ptr), np.int64(5_000_000)))
+        go.set()
+        run_beamform()
     finally:
-        stop.set()
-        thread.join()
+        sys.setswitchinterval(switch_interval_s)
+        go.set()
+        setter.join()
 
-    assert duration_s > 0.01, f"beamform took {duration_s * 1e3:.1f} ms: too short to tell whether it held the GIL"
-    assert max_gap_s < 0.5 * duration_s, (
-        f"ticker thread stalled for {max_gap_s * 1e3:.1f} ms during a {duration_s * 1e3:.1f} ms beamform call: "
-        "the GIL was not released"
-    )
+    assert flag[1] == 1, "beamform held the GIL while waiting on the GPU"
 
 
 def test_nvcc_version():

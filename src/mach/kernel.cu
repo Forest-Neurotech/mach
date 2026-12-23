@@ -1017,12 +1017,26 @@ void beamform(
     int cpu_count = check_devices(channel_data, rx_coords_m, scan_coords_m, tx_wave_arrivals_s, out);
 
 
+    if (cpu_count > 0) {
+        // Use PyErr_WarnEx directly instead of Python warnings module
+        // This is more reliable across different binding libraries
+        std::string warning_msg = "Found " + std::to_string(cpu_count) + " input array(s) on CPU. " +
+                                  "This will add latency due to CPU<->GPU memory transfers. " +
+                                  "For optimal performance with CUDA beamforming, move arrays to GPU using cupy, jax, or similar.";
+        if (PyErr_WarnEx(PyExc_UserWarning, warning_msg.c_str(), 1) < 0) {
+            // Warning was converted to exception by warning filters - let it propagate
+            // This respects Python's warning filter configuration (e.g., -W error)
+            // https://docs.python.org/3/c-api/exceptions.html
+            return;
+        }
+    }
+
+    // Release the GIL because nothing below touches Python objects.
+    nb::gil_scoped_release release;
+
     // If all arrays are already on CUDA, use the direct kernel call
     bool all_cuda = (cpu_count == 0);
     if (all_cuda) {
-        // Release the GIL for the blocking kernel launch and synchronize. Nothing below
-        // touches Python objects; C++ exceptions re-acquire the GIL as the scope unwinds.
-        nb::gil_scoped_release release;
         // All arrays are on GPU - use direct kernel call
         const float3* d_rx_coords_m = reinterpret_cast<const float3*>(rx_coords_m.data());
         const float3* d_scan_coords_m = reinterpret_cast<const float3*>(scan_coords_m.data());
@@ -1043,24 +1057,6 @@ void beamform(
         }
         return;
     }
-
-    // Use PyErr_WarnEx directly instead of Python warnings module
-    // This is more reliable across different binding libraries
-    std::string warning_msg = "Found " + std::to_string(cpu_count) + " input array(s) on CPU. " +
-                              "This will add latency due to CPU<->GPU memory transfers. " +
-                              "For optimal performance with CUDA beamforming, move arrays to GPU using cupy, jax, or similar.";
-    if (PyErr_WarnEx(PyExc_UserWarning, warning_msg.c_str(), 1) < 0) {
-        // Warning was converted to exception by warning filters - let it propagate
-        // This respects Python's warning filter configuration (e.g., -W error)
-        // https://docs.python.org/3/c-api/exceptions.html
-        return;
-    }
-
-    // Release the GIL for the host<->device copies, kernel launch and synchronize, so other
-    // Python threads can run meanwhile. Nothing below touches Python objects. Declared before
-    // the device buffers so they are freed while still released; C++ exceptions (e.g.
-    // cuda::cuda_error) re-acquire the GIL as the scope unwinds, before nanobind translates them.
-    nb::gil_scoped_release release;
 
     // RAII GPU device memory for arrays that start on CPU. Buffers are allocated
     // uninitialized from the device's default memory pool and freed, stream-ordered,
