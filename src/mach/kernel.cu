@@ -6,10 +6,20 @@
 #include <cmath>
 #include <complex>
 #include <cstdio>
-#include <memory>
-#include <new>
 #include <optional>
+#include <sstream>
 #include <string>
+
+// cuda::buffer (RAII, stream-ordered device memory) needs CCCL >= 3.2,
+// bundled with CUDA 13.2+ or installed separately (e.g. pip nvidia-cuda-cccl)
+#include <cuda/std/version>
+#if !defined(CCCL_VERSION) || CCCL_VERSION < 3002000
+#error "mach requires CCCL >= 3.2 for cuda::buffer: use the CUDA 13.2+ toolkit or put a newer CCCL first on the include path"
+#endif
+#include <cuda/buffer>
+#include <cuda/devices>
+#include <cuda/memory_pool>
+#include <cuda/stream_ref>
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
@@ -347,11 +357,34 @@ static __device__ __forceinline__ float tukey_apod_weight(float r_norm, float al
 }
 
 /**
+ * @brief Whether this module contains a native cubin (SASS) that can run on a GPU
+ *
+ * MACH_CUDA_SASS_ARCHS is the CMAKE_CUDA_ARCHITECTURES list as a string (e.g. "75 80 ... 120").
+ * A cubin for sm_XY runs on any GPU with the same major version X and minor >= Y.
+ */
+#ifndef MACH_CUDA_SASS_ARCHS
+#define MACH_CUDA_SASS_ARCHS ""  // not built via CMake: assume no native cubin (warn conservatively)
+#endif
+static bool hasNativeCubin(int ccMajor, int ccMinor) {
+    std::istringstream sassArchs(MACH_CUDA_SASS_ARCHS);
+    for (int arch; sassArchs >> arch;) {
+        if (arch / 10 == ccMajor && arch % 10 <= ccMinor) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
  * @brief Check CUDA driver compatibility and warn if incompatible
  *
- * This function checks if the installed CUDA driver is compatible with the
- * NVCC version used to compile this module. Issues a warning if no driver is
- * found or if the driver is incompatible.
+ * Under CUDA minor version compatibility, a module built with any CUDA 13.x toolkit
+ * runs on any CUDA 13.x driver, provided the GPU has a native cubin. PTX JIT (used
+ * when no cubin matches the GPU) needs a driver at least as new as the build toolkit.
+ * https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html
+ *
+ * Issues a warning if no driver is found, if the driver's major version is older
+ * than NVCC's, or if the driver's minor version is older and GPU 0 needs PTX JIT.
  */
 static void checkCudaDriverCompatibility() {
     int driverVersion = 0;
@@ -378,15 +411,32 @@ static void checkCudaDriverCompatibility() {
         return;
     }
 
+    std::string reason;
+    if (driverMajor == nvccMajor) {
+        // Older minor version: fine if GPU 0 has a native cubin (minor version compatibility)
+        cudaDeviceProp prop;
+        int deviceCount = 0;
+        if (cudaGetDeviceCount(&deviceCount) != cudaSuccess || deviceCount == 0 ||
+            cudaGetDeviceProperties(&prop, 0) != cudaSuccess ||
+            hasNativeCubin(prop.major, prop.minor)) {
+            return;
+        }
+        reason = " needs PTX JIT on this GPU (compute capability " +
+                 std::to_string(prop.major) + "." + std::to_string(prop.minor) +
+                 "), which requires a driver at least as new as NVCC " + NVCC_VERSION_STR + ".";
+    } else {
+        reason = " was built with NVCC " + std::string(NVCC_VERSION_STR) +
+                 ", which needs a CUDA " + std::to_string(nvccMajor) + ".x driver.";
+    }
+
     // Python-style warning that driver is too old
     std::string warning_msg =
         "[mach] CUDA driver version (" +
         std::to_string(driverMajor) + "." +
         std::to_string(driverMinor) +
-        ") is too old for code compiled with NVCC " + NVCC_VERSION_STR +
-        ". You may see kernel launch failures or crashes.\n" +
-        "→ Please update your NVIDIA driver to version " +
-        std::to_string(nvccMajor) + "." + std::to_string(nvccMinor) + " or newer.";
+        ") is too old: this module" + reason +
+        " You may see kernel launch failures or crashes.\n" +
+        "→ Please update your NVIDIA driver.";
 
     if (PyErr_WarnEx(PyExc_RuntimeWarning, warning_msg.c_str(), 1) < 0) {
         throw nb::python_error();
@@ -995,50 +1045,6 @@ int check_devices(const Arrays&... arrays) {
 }
 
 /**
- * @brief Deleter that releases CUDA device memory with cudaFree.
- *
- * Errors from cudaFree are ignored: a destructor must not throw, and a failed
- * free (e.g. during context teardown) leaves nothing to recover.
- */
-struct CudaFreeDeleter {
-    void operator()(void* ptr) const noexcept {
-        if (ptr) {
-            cudaFree(ptr);
-        }
-    }
-};
-
-/** @brief Owning pointer to an uninitialized CUDA device array, freed with cudaFree. */
-template<typename T>
-using device_unique_ptr = std::unique_ptr<T[], CudaFreeDeleter>;
-
-/** @brief Thrown when cudaMalloc fails; nanobind maps std::bad_alloc to MemoryError. */
-class cuda_bad_alloc : public std::bad_alloc {
-public:
-    explicit cuda_bad_alloc(cudaError_t err)
-        : msg_(std::string("cudaMalloc failed: ") + cudaGetErrorString(err)) {}
-    const char* what() const noexcept override { return msg_.c_str(); }
-private:
-    std::string msg_;
-};
-
-/**
- * @brief Allocate an uninitialized device array of @p n elements of type T.
- *
- * @throws cuda_bad_alloc (a std::bad_alloc) if cudaMalloc fails.
- */
-template<typename T>
-device_unique_ptr<T> make_device_unique(size_t n) {
-    T* ptr = nullptr;
-    cudaError_t err = cudaMalloc(reinterpret_cast<void**>(&ptr), n * sizeof(T));
-    if (err != cudaSuccess) {
-        cudaGetLastError();  // clear the error so later checks don't see it
-        throw cuda_bad_alloc(err);
-    }
-    return device_unique_ptr<T>(ptr);
-}
-
-/**
  * @brief Main beamforming function that processes ultrasound data on the GPU
  *
  * This function automatically detects the device location of input arrays and handles
@@ -1136,13 +1142,21 @@ void beamform(
         return;
     }
 
-    // RAII-safe GPU device memory allocation for arrays that start on CPU
-    // These unique_ptrs automatically call cudaFree when they go out of scope
-    std::optional<device_unique_ptr<DataType>> d_unique_channel_data;
-    std::optional<device_unique_ptr<float3>> d_unique_rx_coords_m;
-    std::optional<device_unique_ptr<float3>> d_unique_scan_coords_m;
-    std::optional<device_unique_ptr<float>> d_unique_tx_arrivals_s;
-    std::optional<device_unique_ptr<DataType>> d_unique_out;
+    // RAII GPU device memory for arrays that start on CPU. Buffers are allocated
+    // uninitialized from the device's default memory pool and freed, stream-ordered,
+    // when they go out of scope. CCCL raises that pool's release threshold, so freed
+    // memory stays cached for reuse by later calls in this process.
+    // All work runs on the legacy default stream, like the kernel launches and cudaMemcpy.
+    const cuda::stream_ref stream{cudaStream_t{nullptr}};
+    int device_id = 0;
+    checkCudaErrors(cudaGetDevice(&device_id));
+    auto pool = cuda::device_default_memory_pool(cuda::device_ref{device_id});  // non-owning ref
+
+    std::optional<cuda::device_buffer<DataType>> d_unique_channel_data;
+    std::optional<cuda::device_buffer<float3>> d_unique_rx_coords_m;
+    std::optional<cuda::device_buffer<float3>> d_unique_scan_coords_m;
+    std::optional<cuda::device_buffer<float>> d_unique_tx_arrivals_s;
+    std::optional<cuda::device_buffer<DataType>> d_unique_out;
 
 #ifdef CUDA_PROFILE
     {
@@ -1150,24 +1164,24 @@ void beamform(
 #endif
     // Allocate memory only for CPU arrays
     if (channel_data.device_type() == nb::device::cpu::value) {
-        d_unique_channel_data = make_device_unique<DataType>(channel_data.size());
-        checkCudaErrors(cudaMemcpy(d_unique_channel_data->get(), channel_data.data(), channel_data.nbytes(), cudaMemcpyHostToDevice));
+        d_unique_channel_data = cuda::make_buffer<DataType>(stream, pool, channel_data.size(), cuda::no_init);
+        checkCudaErrors(cudaMemcpy(d_unique_channel_data->data(), channel_data.data(), channel_data.nbytes(), cudaMemcpyHostToDevice));
     }
     if (rx_coords_m.device_type() == nb::device::cpu::value) {
-        d_unique_rx_coords_m = make_device_unique<float3>(n_receive_elements);
-        checkCudaErrors(cudaMemcpy(d_unique_rx_coords_m->get(), rx_coords_m.data(), rx_coords_m.nbytes(), cudaMemcpyHostToDevice));
+        d_unique_rx_coords_m = cuda::make_buffer<float3>(stream, pool, n_receive_elements, cuda::no_init);
+        checkCudaErrors(cudaMemcpy(d_unique_rx_coords_m->data(), rx_coords_m.data(), rx_coords_m.nbytes(), cudaMemcpyHostToDevice));
     }
     if (scan_coords_m.device_type() == nb::device::cpu::value) {
-        d_unique_scan_coords_m = make_device_unique<float3>(n_output_voxels);
-        checkCudaErrors(cudaMemcpy(d_unique_scan_coords_m->get(), scan_coords_m.data(), scan_coords_m.nbytes(), cudaMemcpyHostToDevice));
+        d_unique_scan_coords_m = cuda::make_buffer<float3>(stream, pool, n_output_voxels, cuda::no_init);
+        checkCudaErrors(cudaMemcpy(d_unique_scan_coords_m->data(), scan_coords_m.data(), scan_coords_m.nbytes(), cudaMemcpyHostToDevice));
     }
     if (tx_wave_arrivals_s.device_type() == nb::device::cpu::value) {
-        d_unique_tx_arrivals_s = make_device_unique<float>(tx_wave_arrivals_s.size());
-        checkCudaErrors(cudaMemcpy(d_unique_tx_arrivals_s->get(), tx_wave_arrivals_s.data(), tx_wave_arrivals_s.nbytes(), cudaMemcpyHostToDevice));
+        d_unique_tx_arrivals_s = cuda::make_buffer<float>(stream, pool, tx_wave_arrivals_s.size(), cuda::no_init);
+        checkCudaErrors(cudaMemcpy(d_unique_tx_arrivals_s->data(), tx_wave_arrivals_s.data(), tx_wave_arrivals_s.nbytes(), cudaMemcpyHostToDevice));
     }
     if (out.device_type() == nb::device::cpu::value) {
-        d_unique_out = make_device_unique<DataType>(out.size());
-        checkCudaErrors(cudaMemset(d_unique_out->get(), 0, out.nbytes()));
+        d_unique_out = cuda::make_buffer<DataType>(stream, pool, out.size(), cuda::no_init);
+        checkCudaErrors(cudaMemset(d_unique_out->data(), 0, out.nbytes()));
     }
 #ifdef CUDA_PROFILE
     }
@@ -1175,11 +1189,11 @@ void beamform(
 
     // If the array was manually copied to GPU device memory, use the device memory pointer
     // else use the nanobind array data, which was already on GPU device memory
-    const DataType* d_channel_data = d_unique_channel_data ? d_unique_channel_data->get() : channel_data.data();
-    const float3* d_rx_coords_m = d_unique_rx_coords_m ? d_unique_rx_coords_m->get() : reinterpret_cast<const float3*>(rx_coords_m.data());
-    const float3* d_scan_coords_m = d_unique_scan_coords_m ? d_unique_scan_coords_m->get() : reinterpret_cast<const float3*>(scan_coords_m.data());
-    const float* d_tx_arrivals_s = d_unique_tx_arrivals_s ? d_unique_tx_arrivals_s->get() : tx_wave_arrivals_s.data();
-    DataType* d_out = d_unique_out ? d_unique_out->get() : out.data();
+    const DataType* d_channel_data = d_unique_channel_data ? d_unique_channel_data->data() : channel_data.data();
+    const float3* d_rx_coords_m = d_unique_rx_coords_m ? d_unique_rx_coords_m->data() : reinterpret_cast<const float3*>(rx_coords_m.data());
+    const float3* d_scan_coords_m = d_unique_scan_coords_m ? d_unique_scan_coords_m->data() : reinterpret_cast<const float3*>(scan_coords_m.data());
+    const float* d_tx_arrivals_s = d_unique_tx_arrivals_s ? d_unique_tx_arrivals_s->data() : tx_wave_arrivals_s.data();
+    DataType* d_out = d_unique_out ? d_unique_out->data() : out.data();
 #ifdef CUDA_PROFILE
     {
         TIME_SECTION("call_beamform_impl");
@@ -1249,6 +1263,20 @@ NB_MODULE(_cuda_impl, m) {
     // Perform compatibility checks at import time (warns if incompatible)
     checkCudaDriverCompatibility();
     checkComputeCapability();
+
+    // CCCL reports allocation failure as cuda::cuda_error (a std::runtime_error);
+    // surface out-of-memory as MemoryError, as the previous Thrust allocator did and as CuPy does.
+    // Other CUDA errors keep nanobind's default mapping to RuntimeError.
+    nb::register_exception_translator([](const std::exception_ptr& p, void*) {
+        try {
+            std::rethrow_exception(p);
+        } catch (const cuda::cuda_error& e) {
+            if (e.status() != cudaErrorMemoryAllocation) {
+                throw;
+            }
+            PyErr_SetString(PyExc_MemoryError, e.what());
+        }
+    });
 
     // Export InterpolationType enum to Python
     nb::enum_<InterpolationType>(m, "InterpolationType")

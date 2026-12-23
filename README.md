@@ -48,7 +48,8 @@ Build prerequisites:
 * `make`
 * `uv >= 0.9.7`
 * `gcc >= 8`
-* `nvcc >= 12.8`
+* `nvcc >= 13.0`
+* [CCCL](https://github.com/NVIDIA/cccl) >= 3.2 (bundled with the CUDA 13.2+ toolkit)
 
 ### Docker Development
 
