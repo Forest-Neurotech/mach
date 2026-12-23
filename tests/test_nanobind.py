@@ -3,6 +3,8 @@
 import subprocess
 import sys
 import textwrap
+import threading
+import time
 from typing import Any
 
 import numpy as np
@@ -326,6 +328,72 @@ def test_beamform_numpy_inputs_in_fresh_process():
     # S603 is a documented false positive (ruff#4045): the arguments are this interpreter and a constant script
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)  # noqa: S603
     assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+
+
+def test_beamform_releases_gil():
+    """beamform releases the GIL during its CUDA work, so other Python threads keep running.
+
+    A ticker thread records the longest gap between its loop iterations. If beamform held the GIL
+    for the whole host<->device copy, kernel and synchronize, that gap would be about as long as
+    the call itself; with the GIL released it stays far shorter.
+    """
+    rng = np.random.default_rng(0)
+    n_receive_elements, n_samples, n_frames, n_scan_points = 512, 2048, 32, 400_000
+    channel_data = rng.normal(size=(n_receive_elements, n_samples, n_frames)).astype(np.float32)
+    rx_coords_m = np.zeros((n_receive_elements, 3), dtype=np.float32)
+    rx_coords_m[:, 0] = np.linspace(-20e-3, 20e-3, n_receive_elements)
+    scan_coords_m = np.zeros((n_scan_points, 3), dtype=np.float32)
+    scan_coords_m[:, 0] = rng.uniform(-20e-3, 20e-3, n_scan_points)
+    scan_coords_m[:, 2] = rng.uniform(5e-3, 40e-3, n_scan_points)
+    tx_wave_arrivals_s = (scan_coords_m[:, 2] / 1540.0).astype(np.float32)
+    out = np.empty((n_scan_points, n_frames), dtype=np.float32)
+
+    def run_beamform() -> float:
+        start = time.perf_counter()
+        beamform(
+            channel_data=channel_data,
+            rx_coords_m=rx_coords_m,
+            scan_coords_m=scan_coords_m,
+            tx_wave_arrivals_s=tx_wave_arrivals_s,
+            out=out,
+            f_number=0.5,
+            rx_start_s=0.0,
+            sampling_freq_hz=20e6,
+            sound_speed_m_s=1540.0,
+            tukey_alpha=0.0,
+            interp_type=InterpolationType.Quadratic,
+        )
+        return time.perf_counter() - start
+
+    run_beamform()  # warm up: CUDA context, module load and memory pool
+
+    started = threading.Event()
+    stop = threading.Event()
+    max_gap_s = 0.0
+
+    def ticker() -> None:
+        nonlocal max_gap_s
+        previous = time.perf_counter()
+        started.set()
+        while not stop.is_set():
+            now = time.perf_counter()
+            max_gap_s = max(max_gap_s, now - previous)
+            previous = now
+
+    thread = threading.Thread(target=ticker)
+    thread.start()
+    try:
+        started.wait()
+        duration_s = run_beamform()
+    finally:
+        stop.set()
+        thread.join()
+
+    assert duration_s > 0.01, f"beamform took {duration_s * 1e3:.1f} ms: too short to tell whether it held the GIL"
+    assert max_gap_s < 0.5 * duration_s, (
+        f"ticker thread stalled for {max_gap_s * 1e3:.1f} ms during a {duration_s * 1e3:.1f} ms beamform call: "
+        "the GIL was not released"
+    )
 
 
 def test_nvcc_version():

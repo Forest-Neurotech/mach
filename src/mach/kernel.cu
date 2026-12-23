@@ -1020,6 +1020,9 @@ void beamform(
     // If all arrays are already on CUDA, use the direct kernel call
     bool all_cuda = (cpu_count == 0);
     if (all_cuda) {
+        // Release the GIL for the blocking kernel launch and synchronize. Nothing below
+        // touches Python objects; C++ exceptions re-acquire the GIL as the scope unwinds.
+        nb::gil_scoped_release release;
         // All arrays are on GPU - use direct kernel call
         const float3* d_rx_coords_m = reinterpret_cast<const float3*>(rx_coords_m.data());
         const float3* d_scan_coords_m = reinterpret_cast<const float3*>(scan_coords_m.data());
@@ -1052,6 +1055,12 @@ void beamform(
         // https://docs.python.org/3/c-api/exceptions.html
         return;
     }
+
+    // Release the GIL for the host<->device copies, kernel launch and synchronize, so other
+    // Python threads can run meanwhile. Nothing below touches Python objects. Declared before
+    // the device buffers so they are freed while still released; C++ exceptions (e.g.
+    // cuda::cuda_error) re-acquire the GIL as the scope unwinds, before nanobind translates them.
+    nb::gil_scoped_release release;
 
     // RAII GPU device memory for arrays that start on CPU. Buffers are allocated
     // uninitialized from the device's default memory pool and freed, stream-ordered,
