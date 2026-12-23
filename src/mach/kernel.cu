@@ -6,15 +6,13 @@
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <memory>
+#include <new>
 #include <optional>
+#include <string>
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
-
-// Add RAII support for CUDA memory
-#include <thrust/allocate_unique.h>
-#include <thrust/device_allocator.h>
-#include <thrust/detail/raw_pointer_cast.h>
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -997,19 +995,48 @@ int check_devices(const Arrays&... arrays) {
 }
 
 /**
- * @brief Type aliases for thrust::allocate_unique to simplify complex template types
+ * @brief Deleter that releases CUDA device memory with cudaFree.
+ *
+ * Errors from cudaFree are ignored: a destructor must not throw, and a failed
+ * free (e.g. during context teardown) leaves nothing to recover.
+ */
+struct CudaFreeDeleter {
+    void operator()(void* ptr) const noexcept {
+        if (ptr) {
+            cudaFree(ptr);
+        }
+    }
+};
+
+/** @brief Owning pointer to an uninitialized CUDA device array, freed with cudaFree. */
+template<typename T>
+using device_unique_ptr = std::unique_ptr<T[], CudaFreeDeleter>;
+
+/** @brief Thrown when cudaMalloc fails; nanobind maps std::bad_alloc to MemoryError. */
+class cuda_bad_alloc : public std::bad_alloc {
+public:
+    explicit cuda_bad_alloc(cudaError_t err)
+        : msg_(std::string("cudaMalloc failed: ") + cudaGetErrorString(err)) {}
+    const char* what() const noexcept override { return msg_.c_str(); }
+private:
+    std::string msg_;
+};
+
+/**
+ * @brief Allocate an uninitialized device array of @p n elements of type T.
+ *
+ * @throws cuda_bad_alloc (a std::bad_alloc) if cudaMalloc fails.
  */
 template<typename T>
-using device_allocator = thrust::device_allocator<T>;
-
-template<typename T>
-using device_unique_ptr = std::unique_ptr<
-    T[],
-    thrust::uninitialized_array_allocator_delete<
-        T,
-        typename thrust::detail::allocator_traits<device_allocator<T>>::template rebind_traits<T>::allocator_type
-    >
->;
+device_unique_ptr<T> make_device_unique(size_t n) {
+    T* ptr = nullptr;
+    cudaError_t err = cudaMalloc(reinterpret_cast<void**>(&ptr), n * sizeof(T));
+    if (err != cudaSuccess) {
+        cudaGetLastError();  // clear the error so later checks don't see it
+        throw cuda_bad_alloc(err);
+    }
+    return device_unique_ptr<T>(ptr);
+}
 
 /**
  * @brief Main beamforming function that processes ultrasound data on the GPU
@@ -1123,45 +1150,40 @@ void beamform(
 #endif
     // Allocate memory only for CPU arrays
     if (channel_data.device_type() == nb::device::cpu::value) {
-        device_allocator<DataType> alloc;
-        d_unique_channel_data = thrust::uninitialized_allocate_unique_n<DataType>(alloc, channel_data.size());
-        checkCudaErrors(cudaMemcpy(thrust::raw_pointer_cast(d_unique_channel_data->get()), channel_data.data(), channel_data.nbytes(), cudaMemcpyHostToDevice));
+        d_unique_channel_data = make_device_unique<DataType>(channel_data.size());
+        checkCudaErrors(cudaMemcpy(d_unique_channel_data->get(), channel_data.data(), channel_data.nbytes(), cudaMemcpyHostToDevice));
     }
     if (rx_coords_m.device_type() == nb::device::cpu::value) {
-        device_allocator<float3> alloc;
-        d_unique_rx_coords_m = thrust::uninitialized_allocate_unique_n<float3>(alloc, n_receive_elements);
-        checkCudaErrors(cudaMemcpy(thrust::raw_pointer_cast(d_unique_rx_coords_m->get()), rx_coords_m.data(), rx_coords_m.nbytes(), cudaMemcpyHostToDevice));
+        d_unique_rx_coords_m = make_device_unique<float3>(n_receive_elements);
+        checkCudaErrors(cudaMemcpy(d_unique_rx_coords_m->get(), rx_coords_m.data(), rx_coords_m.nbytes(), cudaMemcpyHostToDevice));
     }
     if (scan_coords_m.device_type() == nb::device::cpu::value) {
-        device_allocator<float3> alloc;
-        d_unique_scan_coords_m = thrust::uninitialized_allocate_unique_n<float3>(alloc, n_output_voxels);
-        checkCudaErrors(cudaMemcpy(thrust::raw_pointer_cast(d_unique_scan_coords_m->get()), scan_coords_m.data(), scan_coords_m.nbytes(), cudaMemcpyHostToDevice));
+        d_unique_scan_coords_m = make_device_unique<float3>(n_output_voxels);
+        checkCudaErrors(cudaMemcpy(d_unique_scan_coords_m->get(), scan_coords_m.data(), scan_coords_m.nbytes(), cudaMemcpyHostToDevice));
     }
     if (tx_wave_arrivals_s.device_type() == nb::device::cpu::value) {
-        device_allocator<float> alloc;
-        d_unique_tx_arrivals_s = thrust::uninitialized_allocate_unique_n<float>(alloc, tx_wave_arrivals_s.size());
-        checkCudaErrors(cudaMemcpy(thrust::raw_pointer_cast(d_unique_tx_arrivals_s->get()), tx_wave_arrivals_s.data(), tx_wave_arrivals_s.nbytes(), cudaMemcpyHostToDevice));
+        d_unique_tx_arrivals_s = make_device_unique<float>(tx_wave_arrivals_s.size());
+        checkCudaErrors(cudaMemcpy(d_unique_tx_arrivals_s->get(), tx_wave_arrivals_s.data(), tx_wave_arrivals_s.nbytes(), cudaMemcpyHostToDevice));
     }
     if (out.device_type() == nb::device::cpu::value) {
-        device_allocator<DataType> alloc;
-        d_unique_out = thrust::uninitialized_allocate_unique_n<DataType>(alloc, out.size());
-        checkCudaErrors(cudaMemset(thrust::raw_pointer_cast(d_unique_out->get()), 0, out.nbytes()));
+        d_unique_out = make_device_unique<DataType>(out.size());
+        checkCudaErrors(cudaMemset(d_unique_out->get(), 0, out.nbytes()));
     }
 #ifdef CUDA_PROFILE
     }
 #endif
 
+    // If the array was manually copied to GPU device memory, use the device memory pointer
+    // else use the nanobind array data, which was already on GPU device memory
+    const DataType* d_channel_data = d_unique_channel_data ? d_unique_channel_data->get() : channel_data.data();
+    const float3* d_rx_coords_m = d_unique_rx_coords_m ? d_unique_rx_coords_m->get() : reinterpret_cast<const float3*>(rx_coords_m.data());
+    const float3* d_scan_coords_m = d_unique_scan_coords_m ? d_unique_scan_coords_m->get() : reinterpret_cast<const float3*>(scan_coords_m.data());
+    const float* d_tx_arrivals_s = d_unique_tx_arrivals_s ? d_unique_tx_arrivals_s->get() : tx_wave_arrivals_s.data();
+    DataType* d_out = d_unique_out ? d_unique_out->get() : out.data();
 #ifdef CUDA_PROFILE
     {
         TIME_SECTION("call_beamform_impl");
 #endif
-    // If the array was manually copied to GPU device memory, use the device memory pointer
-    // else use the nanobind array data, which was already on GPU device memory
-    const DataType* d_channel_data = d_unique_channel_data ? thrust::raw_pointer_cast(d_unique_channel_data->get()) : channel_data.data();
-    const float3* d_rx_coords_m = d_unique_rx_coords_m ? thrust::raw_pointer_cast(d_unique_rx_coords_m->get()) : reinterpret_cast<const float3*>(rx_coords_m.data());
-    const float3* d_scan_coords_m = d_unique_scan_coords_m ? thrust::raw_pointer_cast(d_unique_scan_coords_m->get()) : reinterpret_cast<const float3*>(scan_coords_m.data());
-    const float* d_tx_arrivals_s = d_unique_tx_arrivals_s ? thrust::raw_pointer_cast(d_unique_tx_arrivals_s->get()) : tx_wave_arrivals_s.data();
-    DataType* d_out = d_unique_out ? thrust::raw_pointer_cast(d_unique_out->get()) : out.data();
     if constexpr (std::is_same_v<DataType, std::complex<float>>) {
         _beamform_impl<float2>(
             reinterpret_cast<const float2*>(d_channel_data),
