@@ -71,7 +71,7 @@ def beamform(
             import cupy as cp
         except ImportError as err:
             raise ImportError(
-                "cupy is currently required to allocate a GPU-compounding output array. Install with: pip install cupy-cuda12x"
+                "cupy is currently required to allocate a GPU-compounding output array. Install with: pip install 'cupy-cuda13x>=14.0.0'"
             ) from err
 
         out = cp.zeros_like(out_orig)

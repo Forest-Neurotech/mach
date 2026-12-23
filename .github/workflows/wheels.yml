@@ -21,23 +21,19 @@ on:
 
 jobs:
   build_wheels:
-    name: Build linux wheels
-    runs-on: ubuntu-22.04
+    name: Build linux wheels (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-22.04
+          - arch: aarch64
+            os: ubuntu-22.04-arm
 
     steps:
     - name: Check out repository
       uses: actions/checkout@v6
-
-    - name: Install CUDA
-      uses: Jimver/cuda-toolkit@v0.2.34
-      id: cuda-toolkit
-      with:
-        method: "network"
-        sub-packages: '["nvcc"]'
-
-    - name: CUDA diagnostic info
-      run: |
-        nvcc --version
 
     - uses: pypa/cibuildwheel@v3.3
 
@@ -49,14 +45,15 @@ jobs:
       uses: actions/upload-artifact@v5
       with:
         path: wheelhouse/*.whl
-        name: dist-linux-wheels
+        name: dist-linux-wheels-${{ matrix.arch }}
 
   test_wheels:
     name: Test wheel import
     needs: [build_wheels]
-    runs-on: ubuntu-22.04
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04' }}
     strategy:
       matrix:
+        arch: [x86_64, aarch64]
         python-version: ["3.11", "3.12", "3.13", "3.14"]
 
     steps:
@@ -68,7 +65,7 @@ jobs:
     - name: Download wheels
       uses: actions/download-artifact@v6
       with:
-        name: dist-linux-wheels
+        name: dist-linux-wheels-${{ matrix.arch }}
         path: wheelhouse
 
     - name: Install wheel
@@ -116,9 +113,10 @@ jobs:
   smoke_test:
     name: check PyPI release
     needs: [upload_all]
-    runs-on: ubuntu-22.04
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04' }}
     strategy:
       matrix:
+        arch: [x86_64, aarch64]
         python-version: ["3.11", "3.12", "3.13", "3.14"]
 
     steps:
