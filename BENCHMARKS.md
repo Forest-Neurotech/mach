@@ -194,3 +194,5 @@ For Maximum Throughput:
 1. **Keep data on GPU**: Use CuPy/JAX arrays to avoid CPU↔GPU transfers
 2. **Use sufficient ensemble size**: Use ≥16 frames for complex64 or ≥32 frames for float32 to fully coalesce reads to global memory
 3. **Ensure contiguous frame dimension**: The kernel requires frame-contiguous memory layouts.
+4. **Overlap GPU work with `wait=False`**: When `out` and every input are GPU arrays of one library (CuPy or PyTorch), `beamform(..., wait=False)` queues its work on that library's current stream and returns, so you can upload the next batch on another stream meanwhile. Synchronize the stream before stopping a timer.
+5. **Use threads for NumPy inputs**: `beamform` releases the GIL while it waits, so other Python threads keep running.

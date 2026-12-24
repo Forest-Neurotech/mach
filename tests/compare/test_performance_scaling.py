@@ -175,8 +175,6 @@ def test_scaling_voxels(benchmark, base_scaling_data, grid_resolution):
             modulation_freq_hz=float(params["fc"]),
             tukey_alpha=0.0,
         )
-        # beamform returns before the GPU finishes; wait so the benchmark times the kernel.
-        cp.cuda.get_current_stream().synchronize()
         return result
 
     # Benchmark the function
@@ -258,8 +256,6 @@ def test_scaling_receive_elements(benchmark, base_scaling_data, element_multipli
             modulation_freq_hz=float(params["fc"]),
             tukey_alpha=0.0,
         )
-        # beamform returns before the GPU finishes; wait so the benchmark times the kernel.
-        cp.cuda.get_current_stream().synchronize()
         return result
 
     # Benchmark the function
@@ -335,8 +331,6 @@ def test_scaling_ensemble_size(benchmark, base_scaling_data, frame_multiplier):
             modulation_freq_hz=float(params["fc"]),
             tukey_alpha=0.0,
         )
-        # beamform returns before the GPU finishes; wait so the benchmark times the kernel.
-        cp.cuda.get_current_stream().synchronize()
         return result
 
     # Benchmark the function

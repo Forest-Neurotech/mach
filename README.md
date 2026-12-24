@@ -87,13 +87,6 @@ Try our [examples](https://forest-neurotech.github.io/mach/examples/):
 
 If you don't have a CUDA-enabled GPU, you can download the notebook from the [docs](https://forest-neurotech.github.io/mach/examples/) and open in Google Colab (select a GPU instance).
 
-## Performance notes
-
-* **Keep arrays on the GPU.** NumPy inputs are copied to the GPU and back on every call.
-* **`beamform` is asynchronous for GPU arrays.** When `out` and every input are CuPy arrays (or all PyTorch tensors), `beamform` queues its work on that library's current stream and returns before the GPU finishes, so you can overlap it with other work, such as uploading the next batch on another stream. Mixing libraries (for example JAX inputs with a CuPy `out`) or passing NumPy arrays makes the call wait.
-* **Synchronize before timing.** Call `cp.cuda.get_current_stream().synchronize()` (or `torch.cuda.synchronize()`) before stopping a timer.
-* **Use threads for NumPy inputs.** `beamform` releases the GIL while it waits, so other Python threads keep running.
-
 ## Contributing
 
 We welcome contributions! Please see [CONTRIBUTING.md](https://github.com/Forest-Neurotech/mach/blob/812062f/CONTRIBUTING.md) for guidelines.

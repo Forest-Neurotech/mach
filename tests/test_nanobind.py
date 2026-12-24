@@ -130,11 +130,31 @@ def hold_stream(cp, stream, seconds=0.5):
         spin((1,), (1,), (cp.uint64(int(seconds * 1e9)),))
 
 
+@pytest.mark.parametrize("out_kind", ["cupy", "numpy"])
+def test_beamform_waits_for_gpu_work_by_default(out_kind):
+    """By default, beamform returns finished results, computed after the work pending on its inputs."""
+    cp = pytest.importorskip("cupy")
+    source, coords, grid, arrivals = make_stream_test_data(cp, cp.float32)
+    expected = beamform(source, coords, grid, arrivals, **STREAM_TEST_KWARGS).get()
+    assert np.any(expected != 0)
+
+    side = cp.cuda.Stream(non_blocking=True)
+    channel_data = cp.zeros_like(source)
+    out = (cp if out_kind == "cupy" else np).zeros(expected.shape, dtype=np.float32)
+    cp.cuda.Device().synchronize()
+    with side:
+        hold_stream(cp, side)
+        channel_data[...] = source
+        beamform(channel_data, coords, grid, arrivals, out=out, **STREAM_TEST_KWARGS)
+        assert side.done
+
+    np.testing.assert_allclose(cp.asnumpy(out), expected, rtol=1e-5, atol=1e-6)
+
+
 @pytest.mark.parametrize("stream_kind", ["default", "side"])
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
-@pytest.mark.parametrize("pass_out", [False, True])
-def test_beamform_acts_like_an_operation_on_the_current_stream(stream_kind, dtype, pass_out):
-    """With GPU arrays, beamform queues its work on the library's current stream and returns.
+def test_beamform_without_wait_acts_like_an_operation_on_the_current_stream(stream_kind, dtype):
+    """With ``wait=False``, beamform queues its work on the library's current stream and returns.
 
     The input is written on a busy stream, the current CuPy stream. beamform must run
     after that write, return before it finishes, and be seen by the next operation on
@@ -144,46 +164,23 @@ def test_beamform_acts_like_an_operation_on_the_current_stream(stream_kind, dtyp
     source, coords, grid, arrivals = make_stream_test_data(cp, getattr(cp, dtype))
     expected = beamform(source, coords, grid, arrivals, **STREAM_TEST_KWARGS)
     expected_doubled = expected * 2
-    cp.cuda.Device().synchronize()
     assert bool(cp.any(expected != 0))
 
     stream = cp.cuda.Stream.null if stream_kind == "default" else cp.cuda.Stream(non_blocking=True)
     channel_data = cp.zeros_like(source)
-    out = cp.zeros_like(expected) if pass_out else None
     cp.cuda.Device().synchronize()
 
     with stream:
         hold_stream(cp, stream)
         channel_data[...] = source
-        result = beamform(channel_data, coords, grid, arrivals, out=out, **STREAM_TEST_KWARGS)
+        result = beamform(channel_data, coords, grid, arrivals, wait=False, **STREAM_TEST_KWARGS)
         returned_early = not stream.done
         doubled = result * 2
 
-    # beamform returned while the input was still being written, so it did not wait.
     assert returned_early
     stream.synchronize()
     cp.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-6)
     cp.testing.assert_allclose(doubled, expected_doubled, rtol=1e-5, atol=1e-6)
-
-
-def test_beamform_with_arrays_from_another_library_waits():
-    """GPU inputs from another library than ``out`` (JAX) are beamformed before the call returns."""
-    cp = pytest.importorskip("cupy")
-    jnp = pytest.importorskip("jax.numpy")
-    source, coords, grid, arrivals = make_stream_test_data(cp, cp.float32)
-    expected = beamform(source, coords, grid, arrivals, **STREAM_TEST_KWARGS)
-    cp.cuda.Device().synchronize()
-    jax_inputs = [jnp.asarray(array.get()) for array in (source, coords, grid, arrivals)]
-    # Warm up, so the call below returns well within the time the stream is held busy.
-    beamform(*jax_inputs, out=cp.zeros_like(expected), **STREAM_TEST_KWARGS)
-
-    side = cp.cuda.Stream(non_blocking=True)
-    with side:
-        out = cp.zeros_like(expected)
-        hold_stream(cp, side)
-        beamform(*jax_inputs, out=out, **STREAM_TEST_KWARGS)
-        assert side.done
-    cp.testing.assert_allclose(out, expected, rtol=1e-5, atol=1e-6)
 
 
 def test_beamform_gpu_arrays_with_scalar_needing_conversion():
@@ -197,29 +194,7 @@ def test_beamform_gpu_arrays_with_scalar_needing_conversion():
     kwargs = {**STREAM_TEST_KWARGS, "f_number": 1.7}
     result = beamform(channel_data, coords, grid, arrivals, **kwargs)
     expected = beamform(channel_data.get(), coords.get(), grid.get(), arrivals.get(), **kwargs)
-    cp.cuda.Stream.null.synchronize()
     np.testing.assert_allclose(result.get(), expected, rtol=1e-5, atol=1e-6)
-
-
-def test_beamform_with_cpu_arrays_waits():
-    """With any CPU array, beamform finishes its work, and the GPU input's pending write, before returning."""
-    cp = pytest.importorskip("cupy")
-    source, coords, grid, arrivals = make_stream_test_data(cp, cp.float32)
-    expected = beamform(source, coords, grid, arrivals, **STREAM_TEST_KWARGS)
-    cp.cuda.Device().synchronize()
-
-    side = cp.cuda.Stream(non_blocking=True)
-    channel_data = cp.zeros_like(source)
-    out = np.zeros(expected.shape, dtype=np.float32)
-    cpu_inputs = (coords.get(), grid.get(), arrivals.get())
-    cp.cuda.Device().synchronize()
-    with side:
-        hold_stream(cp, side)
-        channel_data[...] = source
-        beamform(channel_data, *cpu_inputs, out=out, **STREAM_TEST_KWARGS)
-
-    assert side.done
-    np.testing.assert_allclose(out, expected.get(), rtol=1e-5, atol=1e-6)
 
 
 def test_beamform_with_complex_data(xp, test_data):
