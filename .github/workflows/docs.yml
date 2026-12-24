@@ -36,7 +36,7 @@ jobs:
   build:
     strategy:
       matrix:
-        python-version: ["3.11"]
+        python-version: ["3.13"]
         # Need to use a GPU to run the example gallery
         os: ["linux-x64-nvidia-gpu-t4"]
     runs-on: ${{ matrix.os }}
