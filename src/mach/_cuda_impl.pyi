@@ -36,6 +36,7 @@ def beamform(
     tukey_alpha: float = 0.5,
     interp_type: InterpolationType = InterpolationType.Linear,
     stream: int = 0,
+    wait: bool = True,
 ) -> None: ...
 @overload
 def beamform(
@@ -52,4 +53,5 @@ def beamform(
     tukey_alpha: float = 0.5,
     interp_type: InterpolationType = InterpolationType.Linear,
     stream: int = 0,
+    wait: bool = True,
 ) -> None: ...

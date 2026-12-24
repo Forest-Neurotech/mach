@@ -2,7 +2,7 @@
 
 from typing import Any, cast
 
-from array_api_compat import is_writeable_array
+from array_api_compat import device, is_writeable_array
 from jaxtyping import Num, Real
 
 from mach._array_api import Array, array_namespace
@@ -33,7 +33,6 @@ def beamform(  # noqa: C901
     modulation_freq_hz: float | None = None,
     tukey_alpha: float = 0.5,
     interp_type: InterpolationType = InterpolationType.Linear,
-    stream: Any = None,
 ) -> Array:
     """CUDA ultrasound beamforming with automatic GPU/CPU dispatch.
 
@@ -54,9 +53,9 @@ def beamform(  # noqa: C901
     but it adds about 0.1ms overhead (on AMD Ryzen Threadripper Pro).
     If your inputs are properly shaped/typed, or you are okay reading nanobind's
     slightly-confusing type-check error messages, you can use `nb_beamform` directly.
-    `nb_beamform` launches on its ``stream`` argument, an int handle that defaults to 0
-    (the legacy default stream), and skips the DLPack stream handshake, so it does not
-    wait for pending work on the arrays' current streams.
+    `nb_beamform` skips the stream handling described under Notes: it waits for the
+    kernel unless called with ``wait=False``, and runs on its ``stream`` argument
+    (an int handle, by default the legacy default stream).
 
     Args:
         channel_data:
@@ -107,27 +106,6 @@ def beamform(  # noqa: C901
             - InterpolationType.Linear: Linear interpolation (default, good balance)
             - InterpolationType.Quadratic: Quadratic interpolation (higher quality, slower)
 
-        stream:
-            CUDA stream to run on: any object with ``__cuda_stream__`` (such as a
-            CuPy or PyTorch stream), or a raw ``cudaStream_t`` handle as an int.
-            Defaults to the legacy default stream (0).
-
-            GPU arrays must be ready on their library's current stream, as DLPack
-            expects. ``beamform`` uses the DLPack stream handshake, so the kernel
-            runs after work already queued on those streams, including the dtype
-            and layout conversions ``beamform`` itself makes.
-
-            If every array is on the GPU, ``beamform`` returns as soon as the work
-            is queued, like a CuPy or PyTorch operation. The output is ready on
-            ``stream``: later work on that stream, such as ``out.get()`` or
-            ``tensor.cpu()``, waits for it. To use ``out`` on another non-blocking
-            stream, pass that stream (for example
-            ``stream=cp.cuda.get_current_stream()`` inside ``with cp.cuda.Stream(non_blocking=True):``)
-            or synchronize ``stream`` first. Call ``stream.synchronize()`` before
-            timing the call. Keep the input arrays alive until the work finishes.
-            If any array is on the CPU, ``beamform`` waits for the stream before
-            returning.
-
     Returns:
         Beamformed data with shape (n_scan, nframes).
         Will be out if provided, otherwise a new array will be created.
@@ -140,6 +118,14 @@ def beamform(  # noqa: C901
         - For optimal performance, use contiguous arrays with appropriate dtypes.
         - If the input arrays are not contiguous, the function automatically handles memory layout conversion.
         - Arrays can be on different devices (CPU/GPU); automatic copying will be performed with performance warnings.
+        - Asynchronous use: when ``out`` and every input are GPU arrays of the same library
+          (CuPy or PyTorch), ``beamform`` queues its work on that library's current stream
+          and returns before the GPU finishes, like one of the library's own operations.
+          Otherwise (any CPU array, or GPU inputs from another library such as JAX) it
+          returns finished results.
+        - Synchronize the stream (for example ``cp.cuda.get_current_stream().synchronize()``)
+          before timing an asynchronous call or reading ``out`` from another stream.
+        - GPU inputs must be ready on their library's current stream, as DLPack expects.
 
     Examples:
         Basic plane wave beamforming:
@@ -249,8 +235,6 @@ def beamform(  # noqa: C901
     if out is not None and not hasattr(out, "__dlpack_device__"):
         raise TypeError("Array 'out' does not support DLPack protocol")
 
-    stream_handle = _stream_handle(stream)
-
     # Ensure float32 dtype for coordinate arrays
     rx_coords_m = xp_coords.astype(rx_coords_m, xp_coords.float32, copy=False)
     scan_coords_m = xp_grid.astype(scan_coords_m, xp_grid.float32, copy=False)
@@ -281,7 +265,7 @@ def beamform(  # noqa: C901
     tx_wave_arrivals_s = try_contiguous(tx_wave_arrivals_s)
 
     if out is None:
-        out = xp_data.zeros((n_scan, nframes), dtype=output_dtype)
+        out = xp_data.zeros((n_scan, nframes), dtype=output_dtype, device=device(channel_data))
     else:
         # Validate output array dtype matches input
         expected_dtype = xp_data.complex64 if is_complex else xp_data.float32
@@ -295,14 +279,27 @@ def beamform(  # noqa: C901
 
     assert modulation_freq_hz is not None
 
+    # Run on the stream that the library owning `out` will read it on, like one of its own operations.
+    # Only that library has to see the result in order, so input-only libraries (JAX) need no stream of their own.
+    stream = _current_stream(out) if _is_cuda_array(out) else None
+    # Return before the GPU finishes only if `out`'s library also owns every input: it then keeps them,
+    # and the temporaries converted above, alive for work queued on its stream.
+    xp_out = array_namespace(out)
+    inputs = (channel_data, rx_coords_m, scan_coords_m, tx_wave_arrivals_s)
+    wait = stream is None or any(
+        not _is_cuda_array(array) or xp is not xp_out
+        for array, xp in zip(inputs, (xp_data, xp_coords, xp_grid, xp_idt), strict=True)
+    )
+    stream = stream or _DLPACK_LEGACY_STREAM
+
     # Nanobind's generated stub types these args as NumPy `ArrayLike`,
     # but we intentionally pass broader DLPack-compatible arrays (NumPy/CuPy/JAX/custom).
     nb_beamform(
-        channel_data=_on_stream(channel_data, stream_handle),
-        rx_coords_m=_on_stream(rx_coords_m, stream_handle),
-        scan_coords_m=_on_stream(scan_coords_m, stream_handle),
-        tx_wave_arrivals_s=_on_stream(tx_wave_arrivals_s, stream_handle),
-        out=_on_stream(out, stream_handle),
+        channel_data=_on_stream(channel_data, stream),
+        rx_coords_m=_on_stream(rx_coords_m, stream),
+        scan_coords_m=_on_stream(scan_coords_m, stream),
+        tx_wave_arrivals_s=_on_stream(tx_wave_arrivals_s, stream),
+        out=_on_stream(out, stream),
         f_number=f_number,
         rx_start_s=rx_start_s,
         sampling_freq_hz=sampling_freq_hz,
@@ -310,7 +307,8 @@ def beamform(  # noqa: C901
         modulation_freq_hz=modulation_freq_hz,
         tukey_alpha=tukey_alpha,
         interp_type=interp_type,
-        stream=stream_handle,
+        stream=stream,
+        wait=wait,
     )
 
     return cast(Array, out)
@@ -318,38 +316,27 @@ def beamform(  # noqa: C901
 
 # DLPack device type for CUDA device memory.
 _DLPACK_CUDA = 2
+# DLPack's stream value for the legacy default stream. It equals the cudaStreamLegacy handle,
+# as every other DLPack CUDA stream value equals its cudaStream_t handle.
+_DLPACK_LEGACY_STREAM = 1
 
 
 def _is_cuda_array(array: Any) -> bool:
     return array.__dlpack_device__()[0] == _DLPACK_CUDA
 
 
-def _stream_handle(stream: Any) -> int:
-    """Return the ``cudaStream_t`` handle to launch on, as an int."""
-    if stream is None:
-        return 0
-    if isinstance(stream, int) and not isinstance(stream, bool):
-        return stream
-    if hasattr(stream, "__cuda_stream__"):
-        # CUDA stream protocol, implemented by CuPy, PyTorch, and cuda.core: returns (version, handle).
-        _, handle = stream.__cuda_stream__()
-        return int(handle)
-    raise TypeError(f"stream must be a CUDA stream object or an int handle, got {type(stream)}")
-
-
 class _OnStream:
-    """DLPack view of a CUDA array that exports only once its pending work is ordered before a stream.
+    """DLPack view of a CUDA array whose export orders the array's pending work before a stream.
 
     Nanobind imports arrays without the DLPack stream handshake, so this wrapper does it:
     passing ``stream`` to ``__dlpack__`` makes the array's library order the work on its
-    current stream before ``handle``. It exports afresh each time, because nanobind may
+    current stream before ``stream``. It exports afresh each time, because nanobind may
     import an argument more than once while it tries overloads.
     """
 
-    def __init__(self, array: Any, handle: int):
+    def __init__(self, array: Any, stream: int):
         self._array = array
-        # DLPack reserves 0 for CUDA. 1 names the legacy default stream, like cudaStreamLegacy.
-        self._stream = handle or 1
+        self._stream = stream
 
     def __dlpack_device__(self) -> tuple[int, int]:
         return self._array.__dlpack_device__()
@@ -358,6 +345,37 @@ class _OnStream:
         return self._array.__dlpack__(**{**kwargs, "stream": self._stream})
 
 
-def _on_stream(array: Any, handle: int) -> Any:
+def _on_stream(array: Any, stream: int) -> Any:
     """Wrap a CUDA array so nanobind imports it after the work pending on it; return CPU arrays unchanged."""
-    return _OnStream(array, handle) if _is_cuda_array(array) else array
+    return _OnStream(array, stream) if _is_cuda_array(array) else array
+
+
+class _StreamProbe:
+    """DLPack view of an array that records the stream its consumer asks for."""
+
+    def __init__(self, array: Any):
+        self._array = array
+        self.stream: Any = None
+
+    def __dlpack_device__(self) -> tuple[int, int]:
+        return self._array.__dlpack_device__()
+
+    def __dlpack__(self, **kwargs: Any) -> Any:
+        self.stream = kwargs.get("stream")
+        return self._array.__dlpack__(**kwargs)
+
+
+def _current_stream(array: Any) -> int | None:
+    """Return the stream that the library of a CUDA array currently runs on, as a DLPack stream value.
+
+    A DLPack consumer names the stream it will use the data on, so importing a probe of
+    ``array`` into its own library reveals that stream without library-specific code.
+    Returns None if the library does not name one.
+    """
+    from_dlpack = getattr(array_namespace(array), "from_dlpack", None)
+    if from_dlpack is None:
+        return None
+    probe = _StreamProbe(array)
+    from_dlpack(probe)
+    stream = probe.stream
+    return stream if isinstance(stream, int) and stream > 0 else None

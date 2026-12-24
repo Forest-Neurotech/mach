@@ -1007,7 +1007,8 @@ void beamform(
     float modulation_freq_hz,
     float tukey_alpha,
     InterpolationType interp_type,
-    uintptr_t stream_handle
+    uintptr_t stream_handle,
+    bool wait
 ) {
     static_assert(std::is_same_v<DataType, float> || std::is_same_v<DataType, std::complex<float>>,
                   "DataType must be float (for RF data) or std::complex<float> (for I/Q data). "
@@ -1045,16 +1046,6 @@ void beamform(
     bool all_cuda = (cpu_count == 0);
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
 
-    // The kernel runs on the current device, so CUDA arrays must live there.
-    int device_id;
-    checkCudaErrors(cudaGetDevice(&device_id));
-    auto on_other_device = [device_id](const auto& array) {
-        return array.device_type() == nb::device::cuda::value && array.device_id() != device_id;
-    };
-    if (on_other_device(channel_data) || on_other_device(rx_coords_m) || on_other_device(scan_coords_m) ||
-        on_other_device(tx_wave_arrivals_s) || on_other_device(out)) {
-        throw std::invalid_argument("All CUDA arrays must be on the current CUDA device.");
-    }
     if (all_cuda) {
         // All arrays are on GPU - use direct kernel call
         const float3* d_rx_coords_m = reinterpret_cast<const float3*>(rx_coords_m.data());
@@ -1074,6 +1065,9 @@ void beamform(
                 n_receive_elements, n_samples, n_output_voxels, n_frames,
                 f_number, rx_start_s, sampling_freq_hz, sound_speed_m_s, modulation_freq_hz, tukey_alpha, interp_type, stream);
         }
+        if (wait) {
+            checkCudaErrors(cudaStreamSynchronize(stream));
+        }
         return;
     }
 
@@ -1083,6 +1077,8 @@ void beamform(
     // memory stays cached for reuse by later calls in this process.
     // Copies, kernel, and frees all run on the caller's stream.
     const cuda::stream_ref stream_ref{stream};
+    int device_id = 0;
+    checkCudaErrors(cudaGetDevice(&device_id));
     // CCCL allocates through the driver API, which needs a current context. If this is the
     // process's first CUDA call (e.g. NumPy-only inputs), none exists yet; since CUDA 12,
     // cudaSetDevice initializes the device's primary context and makes it current.
@@ -1220,7 +1216,8 @@ NB_MODULE(_cuda_impl, m) {
         "modulation_freq_hz"_a,
         "tukey_alpha"_a = 0.5f,
         "interp_type"_a = InterpolationType::Linear,
-        "stream"_a = 0);
+        "stream"_a = 0,
+        "wait"_a = true);
 
     m.def("beamform", &beamform<float>,
         "channel_data"_a.noconvert(),
@@ -1235,5 +1232,6 @@ NB_MODULE(_cuda_impl, m) {
         "modulation_freq_hz"_a = 0.0f,
         "tukey_alpha"_a = 0.5f,
         "interp_type"_a = InterpolationType::Linear,
-        "stream"_a = 0);
+        "stream"_a = 0,
+        "wait"_a = true);
 }
