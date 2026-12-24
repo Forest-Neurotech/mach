@@ -29,7 +29,7 @@ jobs:
   test-gpu:
     strategy:
       matrix:
-        python-version: ["3.11", "3.13"]
+        python-version: ["3.11", "3.14"]
         os: ["linux-x64-nvidia-gpu-t4"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
@@ -57,7 +57,7 @@ jobs:
   benchmark:
     strategy:
       matrix:
-        python-version: ["3.13"]
+        python-version: ["3.14"]
         os: ["linux-x64-nvidia-gpu-t4"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
