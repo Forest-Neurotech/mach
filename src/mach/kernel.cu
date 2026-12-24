@@ -1017,6 +1017,23 @@ void beamform(
     int cpu_count = check_devices(channel_data, rx_coords_m, scan_coords_m, tx_wave_arrivals_s, out);
 
 
+    if (cpu_count > 0) {
+        // Use PyErr_WarnEx directly instead of Python warnings module
+        // This is more reliable across different binding libraries
+        std::string warning_msg = "Found " + std::to_string(cpu_count) + " input array(s) on CPU. " +
+                                  "This will add latency due to CPU<->GPU memory transfers. " +
+                                  "For optimal performance with CUDA beamforming, move arrays to GPU using cupy, jax, or similar.";
+        if (PyErr_WarnEx(PyExc_UserWarning, warning_msg.c_str(), 1) < 0) {
+            // Warning was converted to exception by warning filters - let it propagate
+            // This respects Python's warning filter configuration (e.g., -W error)
+            // https://docs.python.org/3/c-api/exceptions.html
+            throw nb::python_error();
+        }
+    }
+
+    // Release the GIL because nothing below touches Python objects.
+    nb::gil_scoped_release release;
+
     // If all arrays are already on CUDA, use the direct kernel call
     bool all_cuda = (cpu_count == 0);
     if (all_cuda) {
@@ -1038,18 +1055,6 @@ void beamform(
                 n_receive_elements, n_samples, n_output_voxels, n_frames,
                 f_number, rx_start_s, sampling_freq_hz, sound_speed_m_s, modulation_freq_hz, tukey_alpha, interp_type);
         }
-        return;
-    }
-
-    // Use PyErr_WarnEx directly instead of Python warnings module
-    // This is more reliable across different binding libraries
-    std::string warning_msg = "Found " + std::to_string(cpu_count) + " input array(s) on CPU. " +
-                              "This will add latency due to CPU<->GPU memory transfers. " +
-                              "For optimal performance with CUDA beamforming, move arrays to GPU using cupy, jax, or similar.";
-    if (PyErr_WarnEx(PyExc_UserWarning, warning_msg.c_str(), 1) < 0) {
-        // Warning was converted to exception by warning filters - let it propagate
-        // This respects Python's warning filter configuration (e.g., -W error)
-        // https://docs.python.org/3/c-api/exceptions.html
         return;
     }
 

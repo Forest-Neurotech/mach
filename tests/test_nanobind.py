@@ -3,6 +3,8 @@
 import subprocess
 import sys
 import textwrap
+import threading
+import warnings
 from typing import Any
 
 import numpy as np
@@ -326,6 +328,91 @@ def test_beamform_numpy_inputs_in_fresh_process():
     # S603 is a documented false positive (ruff#4045): the arguments are this interpreter and a constant script
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)  # noqa: S603
     assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+
+
+def test_cpu_transfer_warning_as_error():
+    """With warnings turned into errors, the CPU-transfer warning is raised as itself."""
+    rf, _, coords, grid, idt_matrix, _, _, _, _ = create_test_data(np)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(UserWarning, match="CPU<->GPU memory transfers"):
+            beamform(
+                channel_data=rf,
+                rx_coords_m=coords,
+                scan_coords_m=grid,
+                tx_wave_arrivals_s=idt_matrix,
+                f_number=2.0,
+                rx_start_s=0.0,
+                sampling_freq_hz=1e6,
+                sound_speed_m_s=1500.0,
+            )
+
+
+# Spins until the host sets flag[0], or gives up after about timeout_us.
+# Then records in flag[1] whether the host set it in time.
+_WAIT_FOR_HOST_FLAG = r"""
+extern "C" __global__ void wait_for_host_flag(volatile int* flag, long long timeout_us) {
+    for (long long t = 0; t < timeout_us && flag[0] == 0; ++t) {
+        __nanosleep(1000);
+    }
+    flag[1] = flag[0];
+}
+"""
+
+
+def test_beamform_releases_gil():
+    """Other Python threads can run while beamform waits on the GPU.
+
+    A GPU kernel blocks the default stream until a host flag is set, so a NumPy-input beamform
+    cannot finish until a second Python thread sets that flag. Setting it needs the GIL: if
+    beamform held the GIL while blocked, the kernel would time out instead.
+    """
+    cp = pytest.importorskip("cupy")
+    rf, _, coords, grid, idt_matrix, n_frames, _, _, n_scan_points = create_test_data(np)
+    out = np.empty((n_scan_points, n_frames), dtype=np.float32)
+
+    def run_beamform() -> None:
+        beamform(
+            channel_data=rf,
+            rx_coords_m=coords,
+            scan_coords_m=grid,
+            tx_wave_arrivals_s=idt_matrix,
+            out=out,
+            f_number=2.0,
+            rx_start_s=0.0,
+            sampling_freq_hz=1e6,
+            sound_speed_m_s=1500.0,
+        )
+
+    run_beamform()  # warm up: CUDA context, module load and lazy imports
+
+    # Pinned host memory: the kernel reads it while running (one address on the host and device under UVA)
+    flag_memory = cp.cuda.alloc_pinned_memory(2 * np.dtype(np.int32).itemsize)
+    flag = np.frombuffer(flag_memory, dtype=np.int32, count=2)
+    flag[:] = 0
+    wait_for_host_flag = cp.RawKernel(_WAIT_FOR_HOST_FLAG, "wait_for_host_flag")
+
+    go = threading.Event()
+
+    def set_flag() -> None:
+        go.wait()
+        flag[0] = 1
+
+    setter = threading.Thread(target=set_flag)
+    setter.start()
+    switch_interval_s = sys.getswitchinterval()
+    # Hand over the GIL only when a thread releases it, so the setter cannot run before beamform blocks
+    sys.setswitchinterval(1000.0)
+    try:
+        wait_for_host_flag((1,), (1,), (np.uint64(flag_memory.ptr), np.int64(5_000_000)))
+        go.set()
+        run_beamform()
+    finally:
+        sys.setswitchinterval(switch_interval_s)
+        go.set()
+        setter.join()
+
+    assert flag[1] == 1, "beamform held the GIL while waiting on the GPU"
 
 
 def test_nvcc_version():
