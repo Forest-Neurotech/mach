@@ -50,6 +50,12 @@ Build prerequisites:
 * `gcc >= 8`
 * `nvcc >= 13.2`
 
+A full build compiles the kernel for every supported GPU architecture. For a faster development build, name only the [compute capability](https://developer.nvidia.com/cuda/gpus) of your own GPU (for example 89 for an RTX 4090):
+
+```bash
+MACH_CUDA_ARCHITECTURES=89 make compile
+```
+
 ### Docker Development
 
 Compile and test without installing the CUDA *toolkit* using our Docker development environment.
