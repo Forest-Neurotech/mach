@@ -60,7 +60,14 @@ set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --generate-line-info")
 # A cubin also runs on later GPUs with the same major version (sm_100 -> sm_103,
 # sm_120 -> sm_121), which keeps every supported GPU on native code and lets
 # users run any CUDA 13.x driver (minor version compatibility).
-set(CMAKE_CUDA_ARCHITECTURES 75 80 86 89 90 100 110 120)
+# CUDAARCHS (CMake's environment variable for this list) narrows it, e.g. CUDAARCHS=89 for a
+# fast development build. It is read here because CMake itself only reads it on the first
+# configure of a build directory.
+if(DEFINED ENV{CUDAARCHS})
+    set(CMAKE_CUDA_ARCHITECTURES $ENV{CUDAARCHS})
+else()
+    set(CMAKE_CUDA_ARCHITECTURES 75 80 86 89 90 100 110 120)
+endif()
 
 # nanobind requires GCC 8+
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
