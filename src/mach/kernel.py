@@ -108,8 +108,9 @@ def beamform(  # noqa: C901
             If True (default), return once the GPU has finished.
             If False, queue the work and return, like a CuPy or PyTorch operation.
             This requires ``out`` and every input to be GPU arrays of the same library;
+            this prevents input array libraries from freeing the input arrays while the kernel uses them;
             ``out`` is then ready on that library's current stream.
-            The default matches earlier versions and may change in a future release.
+            The default (True) may change in a future release.
 
     Returns:
         Beamformed data with shape (n_scan, nframes).
