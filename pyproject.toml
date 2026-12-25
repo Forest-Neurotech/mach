@@ -220,7 +220,6 @@ markers = [
     # see conftest.py for default-addition of cuda marker
     "cuda: mark test as requiring CUDA-enabled GPU (default for all tests)",
     "no_cuda: mark test as NOT requiring CUDA (exception to the default)",
-    "slow: mark test as slow (skipped with --skip-slow)",
 ]
 testpaths = ["tests"]
 
