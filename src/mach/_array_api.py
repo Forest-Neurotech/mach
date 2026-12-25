@@ -180,3 +180,58 @@ def vector_norm(x: Array, *, axis: int = -1) -> Array:
         return xp.linalg.vector_norm(x, axis=axis)
     magnitude = xp.abs(x)
     return xp.sqrt(xp.sum(magnitude * magnitude, axis=axis))
+
+
+# DLPack's stream value for the legacy default stream. It equals the cudaStreamLegacy handle,
+# as every other DLPack CUDA stream value equals its cudaStream_t handle.
+LEGACY_STREAM = 1
+
+
+def is_cuda_array(array: Any) -> bool:
+    """Whether a DLPack array is in CUDA device memory."""
+    return array.__dlpack_device__()[0] == DLPackDevice.CUDA
+
+
+class _DLPackView:
+    """DLPack view of an array that records the stream its consumer names, and can replace it.
+
+    It exports afresh on each call, because nanobind may import an argument more than once.
+    """
+
+    def __init__(self, array: Any, stream: int | None = None):
+        self._array = array
+        self._stream = stream
+        self.consumer_stream: Any = None
+
+    def __dlpack_device__(self) -> tuple[int, int]:
+        return self._array.__dlpack_device__()
+
+    def __dlpack__(self, **kwargs: Any) -> Any:
+        self.consumer_stream = kwargs.get("stream")
+        if self._stream is not None:
+            kwargs["stream"] = self._stream
+        return self._array.__dlpack__(**kwargs)
+
+
+def on_stream(array: Any, stream: int) -> Any:
+    """Wrap a CUDA array so that importing it orders its pending work before ``stream``.
+
+    Nanobind imports arrays without this DLPack stream handshake. CPU arrays are returned unchanged.
+    """
+    return _DLPackView(array, stream) if is_cuda_array(array) else array
+
+
+def current_stream(array: Any) -> int:
+    """Return the CUDA stream that an array's library currently runs on, as a DLPack stream value.
+
+    A DLPack consumer names the stream it will use the data on, so importing ``array`` into
+    its own library reveals that stream without library-specific code. Returns the legacy
+    default stream for CPU arrays and for libraries that name no stream.
+    """
+    from_dlpack = getattr(array_namespace(array), "from_dlpack", None)
+    if from_dlpack is None or not is_cuda_array(array):
+        return LEGACY_STREAM
+    view = _DLPackView(array)
+    from_dlpack(view)
+    stream = view.consumer_stream
+    return stream if isinstance(stream, int) and stream > 0 else LEGACY_STREAM
