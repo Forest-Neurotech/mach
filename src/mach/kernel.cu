@@ -149,6 +149,7 @@ int check_devices(const Arrays&... arrays) {
  * @param modulation_freq_hz Modulation frequency (Hz)
  * @param tukey_alpha Tukey window alpha for apodization (0=no apodization, 1=full apodization)
  * @param interp_type Interpolation method for sensor data sampling
+ * @param precision Precision of the channel data inside the kernel
  * @param stream_handle CUDA stream handle (cudaStream_t as an integer; 0 is the legacy default stream).
  *        If all arrays are on CUDA, the call returns after queuing the kernel on this stream.
  *        If any array is on the CPU, the call waits for this stream before returning.
@@ -167,6 +168,7 @@ void beamform(
     float modulation_freq_hz,
     float tukey_alpha,
     InterpolationType interp_type,
+    Precision precision,
     uintptr_t stream_handle,
     bool wait
 ) {
@@ -202,6 +204,8 @@ void beamform(
     // Release the GIL because nothing below touches Python objects.
     nb::gil_scoped_release release;
 
+    requireSupportedDevice();
+
     // If all arrays are already on CUDA, use the direct kernel call
     bool all_cuda = (cpu_count == 0);
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
@@ -217,13 +221,13 @@ void beamform(
             float2* d_out = reinterpret_cast<float2*>(out.data());
             _beamform_impl<float2>(d_channel_data, d_rx_coords_m, d_scan_coords_m, d_tx_arrivals_s, d_out,
                 n_receive_elements, n_samples, n_output_voxels, n_frames,
-                f_number, rx_start_s, sampling_freq_hz, sound_speed_m_s, modulation_freq_hz, tukey_alpha, interp_type, stream);
+                f_number, rx_start_s, sampling_freq_hz, sound_speed_m_s, modulation_freq_hz, tukey_alpha, interp_type, precision, stream);
         } else if constexpr (std::is_same_v<DataType, float>) {
             const float* d_channel_data = channel_data.data();
             float* d_out = out.data();
             _beamform_impl<float>(d_channel_data, d_rx_coords_m, d_scan_coords_m, d_tx_arrivals_s, d_out,
                 n_receive_elements, n_samples, n_output_voxels, n_frames,
-                f_number, rx_start_s, sampling_freq_hz, sound_speed_m_s, modulation_freq_hz, tukey_alpha, interp_type, stream);
+                f_number, rx_start_s, sampling_freq_hz, sound_speed_m_s, modulation_freq_hz, tukey_alpha, interp_type, precision, stream);
         }
         if (wait) {
             checkCudaErrors(cudaStreamSynchronize(stream));
@@ -298,6 +302,7 @@ void beamform(
             modulation_freq_hz,
             tukey_alpha,
             interp_type,
+            precision,
             stream
         );
     } else if constexpr (std::is_same_v<DataType, float>) {
@@ -318,6 +323,7 @@ void beamform(
             modulation_freq_hz,
             tukey_alpha,
             interp_type,
+            precision,
             stream
         );
     }
@@ -361,6 +367,11 @@ NB_MODULE(_cuda_impl, m) {
         .value("Linear", InterpolationType::Linear, "Use linear interpolation (default, good balance)")
         .export_values();
 
+    // A Precision.FP16 / Precision.FP32 argument: a string is a TypeError, as for InterpolationType
+    nb::enum_<Precision>(m, "Precision")
+        .value("FP16", Precision::FP16, "Channel data in half precision (default; exact for integers of up to 12 bits)")
+        .value("FP32", Precision::FP32, "Channel data with their rounding residuals (about 1.5x the run time)");
+
     // Overloaded GPU beamform functions - nanobind automatically handles dispatch based on argument types
     m.def("beamform", &beamform<std::complex<float>>,
         "channel_data"_a.noconvert(),
@@ -375,6 +386,7 @@ NB_MODULE(_cuda_impl, m) {
         "modulation_freq_hz"_a,
         "tukey_alpha"_a = 0.5f,
         "interp_type"_a = InterpolationType::Linear,
+        "precision"_a = Precision::FP16,
         "stream"_a = 0,
         "wait"_a = true);
 
@@ -391,6 +403,7 @@ NB_MODULE(_cuda_impl, m) {
         "modulation_freq_hz"_a = 0.0f,
         "tukey_alpha"_a = 0.5f,
         "interp_type"_a = InterpolationType::Linear,
+        "precision"_a = Precision::FP16,
         "stream"_a = 0,
         "wait"_a = true);
 }

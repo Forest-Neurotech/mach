@@ -35,7 +35,7 @@ pip install mach-beamform[all]
 
 Wheel prerequisites:
 * [Linux](https://github.com/pypa/manylinux) with glibc >= 2.34 (Ubuntu 22.04+, RHEL 9, Debian 12)
-* CUDA-enabled GPU with a driver that supports CUDA 13.0 or newer and [compute capability >= 7.5](https://developer.nvidia.com/cuda-gpus)
+* CUDA-enabled GPU with a driver that supports CUDA 13.0 or newer and [compute capability >= 8.0](https://developer.nvidia.com/cuda-gpus) (NVIDIA Ampere / RTX 30-series or newer)
 * CUDA 13.x toolkit when using the CuPy dependency in the `all` extra
 
 ### Build from source
@@ -100,6 +100,7 @@ We welcome contributions! Please see [CONTRIBUTING.md](https://github.com/Forest
 - ✅ Comprehensive error handling
 - ✅ PyPI packaging and distribution
 - ✅ Interpolation options: nearest and linear
+- ✅ One tensor-core kernel for I/Q and RF data, with `precision=Precision.FP16` (default) or `Precision.FP32`
 
 ### Numerically validated, but looking for feedback on API
 - ✅ Coherent compounding

@@ -11,12 +11,13 @@ from mach._check import is_contiguous, try_contiguous
 # Import from the nanobind module
 from ._cuda_impl import (
     InterpolationType,  # type: ignore[attr-defined]
+    Precision,  # type: ignore[attr-defined]
     __nvcc_version__,  # type: ignore[attr-defined]  # noqa: F401
 )
 from ._cuda_impl import beamform as nb_beamform  # type: ignore[attr-defined]
 
-# Export the InterpolationType enum for public use
-__all__ = ["InterpolationType", "beamform"]
+# Export the option enums for public use
+__all__ = ["InterpolationType", "Precision", "beamform"]
 
 
 def beamform(  # noqa: C901
@@ -33,6 +34,7 @@ def beamform(  # noqa: C901
     modulation_freq_hz: float | None = None,
     tukey_alpha: float = 0.5,
     interp_type: InterpolationType = InterpolationType.Linear,
+    precision: Precision = Precision.FP16,
     wait: bool = True,
 ) -> Array:
     """CUDA ultrasound beamforming with automatic GPU/CPU dispatch.
@@ -103,6 +105,16 @@ def beamform(  # noqa: C901
             Interpolation method for sensor data sampling. Options:
             - InterpolationType.NearestNeighbor: Nearest neighbor (fastest, lower quality)
             - InterpolationType.Linear: Linear interpolation (default, good balance)
+        precision:
+            Precision of the channel data inside the kernel. Weights are computed in single precision
+            and sums are accumulated in single precision either way. Options:
+            - Precision.FP16 (default): channel data are rounded to half precision (11 significant bits)
+              after scaling by a power of two. Exact for integer data of up to 12 bits, such as raw
+              ADC samples; other data carry a relative error of about 1e-4.
+            - Precision.FP32: the rounding residuals are beamformed too. Relative error about 1e-6, at
+              about 1.5 times the run time and twice the device memory.
+
+            mach needs a GPU of compute capability 8.0 or newer (NVIDIA Ampere / RTX 30-series onwards).
         wait:
             If True (default), return once the GPU has finished.
             If False, queue the work and return, like a CuPy or PyTorch operation.
@@ -265,6 +277,9 @@ def beamform(  # noqa: C901
 
     assert modulation_freq_hz is not None
 
+    if not isinstance(precision, Precision):
+        raise TypeError(f"precision must be Precision.FP16 or Precision.FP32, got {precision!r}")
+
     if not wait:
         # Only `out`'s library keeps its arrays, and the copies converted above, alive for work queued on its stream.
         xp_out = array_namespace(out)
@@ -290,6 +305,7 @@ def beamform(  # noqa: C901
         modulation_freq_hz=modulation_freq_hz,
         tukey_alpha=tukey_alpha,
         interp_type=interp_type,
+        precision=precision,
         stream=stream,
         wait=wait,
     )
