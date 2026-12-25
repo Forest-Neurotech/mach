@@ -16,7 +16,6 @@ with contextlib.suppress(ImportError):
     HAS_NUMPY = True
 
 HAS_JAX = False
-jax = None
 jnp = None
 with contextlib.suppress(ImportError):
     import jax.numpy as jnp
@@ -40,12 +39,6 @@ def pytest_addoption(parser):
         default=False,
         help="Enable debug mode to save beamformed output",
     )
-    parser.addoption(
-        "--tile-total-frames",
-        type=int,
-        default=None,
-        help="Number of frames to beamform. If larger than the number of frames in the dataset, the dataset will be tiled.",
-    )
 
 
 def pytest_collection_modifyitems(items):
@@ -60,22 +53,6 @@ def pytest_collection_modifyitems(items):
         if "cuda" not in item.keywords:
             # Auto-add cuda marker to all tests by default
             item.add_marker(pytest.mark.cuda)
-
-
-@pytest.fixture
-def beamform_params():
-    """Default beamforming parameters for tests."""
-    return {
-        "f_number": 1.0,
-        "tukey_alpha": 0.5,  # Tukey window alpha parameter. 0.0 -> rectangular window.
-        "time_decim": 1,
-    }
-
-
-@pytest.fixture
-def test_data_dir():
-    """Base directory for test data files."""
-    return Path(__file__).parent / "data"
 
 
 @pytest.fixture
