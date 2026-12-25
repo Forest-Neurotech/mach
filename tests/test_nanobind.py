@@ -132,7 +132,10 @@ def hold_stream(cp, stream, seconds=0.5):
 
 @pytest.mark.parametrize("out_kind", ["cupy", "numpy"])
 def test_beamform_waits_for_gpu_work_by_default(out_kind):
-    """By default, beamform returns finished results, computed after the work pending on its inputs."""
+    """By default, beamform returns finished results, computed after the work pending on its inputs.
+
+    The default only matches earlier versions; it is not a contract for future defaults.
+    """
     cp = pytest.importorskip("cupy")
     source, coords, grid, arrivals = make_stream_test_data(cp, cp.float32)
     expected = beamform(source, coords, grid, arrivals, **STREAM_TEST_KWARGS).get()
@@ -181,6 +184,14 @@ def test_beamform_without_wait_acts_like_an_operation_on_the_current_stream(stre
     stream.synchronize()
     cp.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-6)
     cp.testing.assert_allclose(doubled, expected_doubled, rtol=1e-5, atol=1e-6)
+
+
+def test_beamform_without_wait_rejects_arrays_it_cannot_keep_alive():
+    """``wait=False`` needs ``out`` and every input to be GPU arrays of the same library."""
+    cp = pytest.importorskip("cupy")
+    channel_data, coords, grid, arrivals = make_stream_test_data(cp, cp.float32)
+    with pytest.raises(ValueError, match="wait=False requires"):
+        beamform(channel_data, coords.get(), grid, arrivals, wait=False, **STREAM_TEST_KWARGS)
 
 
 def test_beamform_gpu_arrays_with_scalar_needing_conversion():

@@ -5,7 +5,7 @@ from typing import cast
 from array_api_compat import device, is_writeable_array
 from jaxtyping import Num, Real
 
-from mach._array_api import Array, array_namespace, current_stream, on_stream
+from mach._array_api import Array, array_namespace, current_stream, is_cuda_array, on_stream
 from mach._check import is_contiguous, try_contiguous
 
 # Import from the nanobind module
@@ -109,6 +109,7 @@ def beamform(  # noqa: C901
             If False, queue the work and return, like a CuPy or PyTorch operation.
             This requires ``out`` and every input to be GPU arrays of the same library;
             ``out`` is then ready on that library's current stream.
+            The default matches earlier versions and may change in a future release.
 
     Returns:
         Beamformed data with shape (n_scan, nframes).
@@ -276,6 +277,13 @@ def beamform(  # noqa: C901
         raise ValueError("Output array `out` must be contiguous.")
 
     assert modulation_freq_hz is not None
+
+    if not wait:
+        # Only `out`'s library keeps its arrays, and the copies converted above, alive for work queued on its stream.
+        xp_out = array_namespace(out)
+        arrays = (channel_data, rx_coords_m, scan_coords_m, tx_wave_arrivals_s, out)
+        if not all(is_cuda_array(array) and array_namespace(array) is xp_out for array in arrays):
+            raise ValueError("wait=False requires `out` and every input to be GPU arrays of the same library.")
 
     # Run on the stream that `out`'s library will read it on, like one of its own operations.
     stream = current_stream(out)
