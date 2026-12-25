@@ -50,8 +50,9 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ~/.cache/mach
-          # Key based on known file hashes from cached_download() calls
-          key: mach-data-cache-v1-${{ runner.os }}-c93af0781daeebf771e53a42a629d4f311407410166ef2f1d227e9d2a1b8c641-c349dc1d677c561434fd0e4a74142c4a0a44b7e6ae0a42d446c078a528ef58c1
+          # Hashes from cached_download() calls. Per job, so a job needing fewer
+          # files can't save an incomplete cache that other jobs restore.
+          key: mach-data-cache-v2-${{ runner.os }}-${{ github.workflow }}-${{ github.job }}-c93af0781daeebf771e53a42a629d4f311407410166ef2f1d227e9d2a1b8c641-c349dc1d677c561434fd0e4a74142c4a0a44b7e6ae0a42d446c078a528ef58c1
 
       - name: Setup CUDA environment
         uses: ./.github/actions/setup-cuda-python-env
