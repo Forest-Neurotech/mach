@@ -2,10 +2,10 @@
 
 from typing import cast
 
-from array_api_compat import is_writeable_array
+from array_api_compat import device, is_writeable_array
 from jaxtyping import Num, Real
 
-from mach._array_api import Array, array_namespace
+from mach._array_api import Array, array_namespace, current_stream, is_cuda_array, on_stream
 from mach._check import is_contiguous, try_contiguous
 
 # Import from the nanobind module
@@ -33,6 +33,7 @@ def beamform(  # noqa: C901
     modulation_freq_hz: float | None = None,
     tukey_alpha: float = 0.5,
     interp_type: InterpolationType = InterpolationType.Linear,
+    wait: bool = True,
 ) -> Array:
     """CUDA ultrasound beamforming with automatic GPU/CPU dispatch.
 
@@ -53,6 +54,7 @@ def beamform(  # noqa: C901
     but it adds about 0.1ms overhead (on AMD Ryzen Threadripper Pro).
     If your inputs are properly shaped/typed, or you are okay reading nanobind's
     slightly-confusing type-check error messages, you can use `nb_beamform` directly.
+    `nb_beamform` runs on the legacy default stream unless you pass ``stream``.
 
     Args:
         channel_data:
@@ -102,6 +104,13 @@ def beamform(  # noqa: C901
             - InterpolationType.NearestNeighbor: Nearest neighbor (fastest, lower quality)
             - InterpolationType.Linear: Linear interpolation (default, good balance)
             - InterpolationType.Quadratic: Quadratic interpolation (higher quality, slower)
+        wait:
+            If True (default), return once the GPU has finished.
+            If False, queue the work and return, like a CuPy or PyTorch operation.
+            This requires ``out`` and every input to be GPU arrays of the same library;
+            this prevents input array libraries from freeing the input arrays while the kernel uses them;
+            ``out`` is then ready on that library's current stream.
+            The default (True) may change in a future release.
 
     Returns:
         Beamformed data with shape (n_scan, nframes).
@@ -115,6 +124,8 @@ def beamform(  # noqa: C901
         - For optimal performance, use contiguous arrays with appropriate dtypes.
         - If the input arrays are not contiguous, the function automatically handles memory layout conversion.
         - Arrays can be on different devices (CPU/GPU); automatic copying will be performed with performance warnings.
+        - GPU arrays must be ready on their library's current stream, as DLPack expects.
+          ``beamform`` runs on the current stream of ``out``'s library.
 
     Examples:
         Basic plane wave beamforming:
@@ -254,7 +265,7 @@ def beamform(  # noqa: C901
     tx_wave_arrivals_s = try_contiguous(tx_wave_arrivals_s)
 
     if out is None:
-        out = xp_data.zeros((n_scan, nframes), dtype=output_dtype)
+        out = xp_data.zeros((n_scan, nframes), dtype=output_dtype, device=device(channel_data))
     else:
         # Validate output array dtype matches input
         expected_dtype = xp_data.complex64 if is_complex else xp_data.float32
@@ -268,15 +279,24 @@ def beamform(  # noqa: C901
 
     assert modulation_freq_hz is not None
 
+    if not wait:
+        # Only `out`'s library keeps its arrays, and the copies converted above, alive for work queued on its stream.
+        xp_out = array_namespace(out)
+        arrays = (channel_data, rx_coords_m, scan_coords_m, tx_wave_arrivals_s, out)
+        if not all(is_cuda_array(array) and array_namespace(array) is xp_out for array in arrays):
+            raise ValueError("wait=False requires `out` and every input to be GPU arrays of the same library.")
+
+    # Run on the stream that `out`'s library will read it on, like one of its own operations.
+    stream = current_stream(out)
+
     # Nanobind's generated stub types these args as NumPy `ArrayLike`,
-    # but we intentionally pass broader DLPack-compatible arrays (NumPy/CuPy/JAX/custom),
-    # so we ignore the type error from nanobind's generated stub.
-    nb_beamform(  # ty: ignore[no-matching-overload]
-        channel_data=channel_data,
-        rx_coords_m=rx_coords_m,
-        scan_coords_m=scan_coords_m,
-        tx_wave_arrivals_s=tx_wave_arrivals_s,
-        out=out,
+    # but we intentionally pass broader DLPack-compatible arrays (NumPy/CuPy/JAX/custom).
+    nb_beamform(
+        channel_data=on_stream(channel_data, stream),
+        rx_coords_m=on_stream(rx_coords_m, stream),
+        scan_coords_m=on_stream(scan_coords_m, stream),
+        tx_wave_arrivals_s=on_stream(tx_wave_arrivals_s, stream),
+        out=on_stream(out, stream),
         f_number=f_number,
         rx_start_s=rx_start_s,
         sampling_freq_hz=sampling_freq_hz,
@@ -284,6 +304,8 @@ def beamform(  # noqa: C901
         modulation_freq_hz=modulation_freq_hz,
         tukey_alpha=tukey_alpha,
         interp_type=interp_type,
+        stream=stream,
+        wait=wait,
     )
 
     return cast(Array, out)
