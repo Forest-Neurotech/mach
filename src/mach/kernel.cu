@@ -5,6 +5,7 @@
 #include <iostream>
 #include <cmath>
 #include <complex>
+#include <cstdint>
 #include <cstdio>
 #include <optional>
 #include <sstream>
@@ -652,6 +653,7 @@ __global__ void beamformKernel(
  * @param modulation_freq_hz Modulation frequency (Hz)
  * @param tukey_alpha Tukey window alpha for apodization (0=no apodization, 1=full apodization)
  * @param interp_type Interpolation method for sensor data sampling
+ * @param stream CUDA stream to launch on. The kernel runs asynchronously on this stream.
  */
 template<typename DataType>
 void _beamform_impl(
@@ -670,7 +672,8 @@ void _beamform_impl(
     float sound_speed_m_s,
     float modulation_freq_hz,
     float tukey_alpha,
-    InterpolationType interp_type
+    InterpolationType interp_type,
+    cudaStream_t stream
 ) {
     // Check for potential overflow in sensor data indexing
     const uint64_t n_channel_data = static_cast<uint64_t>(n_receive_elements) * static_cast<uint64_t>(n_samples) * static_cast<uint64_t>(n_frames);
@@ -734,7 +737,7 @@ void _beamform_impl(
     if (apod_flag) {
         if (interp_type == InterpolationType::NearestNeighbor) {
             checkCudaErrors(cudaFuncSetCacheConfig(beamformKernel<DataType, true, InterpolationType::NearestNeighbor>, CACHE_CONFIG));
-            beamformKernel<DataType, true, InterpolationType::NearestNeighbor><<<grid, threads_per_block>>>(
+            beamformKernel<DataType, true, InterpolationType::NearestNeighbor><<<grid, threads_per_block, 0, stream>>>(
                 d_channel_data, n_frames, n_receive_elements, n_samples,
                 d_rx_coords_m, d_scan_coords_m, d_tx_arrivals_s, d_out,
                 sampling_freq_hz, inv_sound_speed_m_s, modulation_freq_hz,
@@ -742,7 +745,7 @@ void _beamform_impl(
             );
         } else { // Linear interpolation
             checkCudaErrors(cudaFuncSetCacheConfig(beamformKernel<DataType, true, InterpolationType::Linear>, CACHE_CONFIG));
-            beamformKernel<DataType, true, InterpolationType::Linear><<<grid, threads_per_block>>>(
+            beamformKernel<DataType, true, InterpolationType::Linear><<<grid, threads_per_block, 0, stream>>>(
                 d_channel_data, n_frames, n_receive_elements, n_samples,
                 d_rx_coords_m, d_scan_coords_m, d_tx_arrivals_s, d_out,
                 sampling_freq_hz, inv_sound_speed_m_s, modulation_freq_hz,
@@ -752,7 +755,7 @@ void _beamform_impl(
     } else {
         if (interp_type == InterpolationType::NearestNeighbor) {
             checkCudaErrors(cudaFuncSetCacheConfig(beamformKernel<DataType, false, InterpolationType::NearestNeighbor>, CACHE_CONFIG));
-            beamformKernel<DataType, false, InterpolationType::NearestNeighbor><<<grid, threads_per_block>>>(
+            beamformKernel<DataType, false, InterpolationType::NearestNeighbor><<<grid, threads_per_block, 0, stream>>>(
                 d_channel_data, n_frames, n_receive_elements, n_samples,
                 d_rx_coords_m, d_scan_coords_m, d_tx_arrivals_s, d_out,
                 sampling_freq_hz, inv_sound_speed_m_s, modulation_freq_hz,
@@ -760,7 +763,7 @@ void _beamform_impl(
             );
         } else { // Linear interpolation
             checkCudaErrors(cudaFuncSetCacheConfig(beamformKernel<DataType, false, InterpolationType::Linear>, CACHE_CONFIG));
-            beamformKernel<DataType, false, InterpolationType::Linear><<<grid, threads_per_block>>>(
+            beamformKernel<DataType, false, InterpolationType::Linear><<<grid, threads_per_block, 0, stream>>>(
                 d_channel_data, n_frames, n_receive_elements, n_samples,
                 d_rx_coords_m, d_scan_coords_m, d_tx_arrivals_s, d_out,
                 sampling_freq_hz, inv_sound_speed_m_s, modulation_freq_hz,
@@ -768,8 +771,8 @@ void _beamform_impl(
             );
         }
     }
-    // Wait for kernel to complete
-    checkCudaErrors(cudaDeviceSynchronize());
+    // Report launch errors without waiting for the kernel to finish.
+    checkCudaErrors(cudaGetLastError());
 }
 
 /**
@@ -895,6 +898,9 @@ int check_devices(const Arrays&... arrays) {
  * @param modulation_freq_hz Modulation frequency (Hz)
  * @param tukey_alpha Tukey window alpha for apodization (0=no apodization, 1=full apodization)
  * @param interp_type Interpolation method for sensor data sampling
+ * @param stream_handle CUDA stream handle (cudaStream_t as an integer; 0 is the legacy default stream).
+ *        If all arrays are on CUDA, the call returns after queuing the kernel on this stream.
+ *        If any array is on the CPU, the call waits for this stream before returning.
  */
 template<typename DataType>
 void beamform(
@@ -909,7 +915,9 @@ void beamform(
     float sound_speed_m_s,
     float modulation_freq_hz,
     float tukey_alpha,
-    InterpolationType interp_type
+    InterpolationType interp_type,
+    uintptr_t stream_handle,
+    bool wait
 ) {
     static_assert(std::is_same_v<DataType, float> || std::is_same_v<DataType, std::complex<float>>,
                   "DataType must be float (for RF data) or std::complex<float> (for I/Q data). "
@@ -945,6 +953,8 @@ void beamform(
 
     // If all arrays are already on CUDA, use the direct kernel call
     bool all_cuda = (cpu_count == 0);
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
+
     if (all_cuda) {
         // All arrays are on GPU - use direct kernel call
         const float3* d_rx_coords_m = reinterpret_cast<const float3*>(rx_coords_m.data());
@@ -956,13 +966,16 @@ void beamform(
             float2* d_out = reinterpret_cast<float2*>(out.data());
             _beamform_impl<float2>(d_channel_data, d_rx_coords_m, d_scan_coords_m, d_tx_arrivals_s, d_out,
                 n_receive_elements, n_samples, n_output_voxels, n_frames,
-                f_number, rx_start_s, sampling_freq_hz, sound_speed_m_s, modulation_freq_hz, tukey_alpha, interp_type);
+                f_number, rx_start_s, sampling_freq_hz, sound_speed_m_s, modulation_freq_hz, tukey_alpha, interp_type, stream);
         } else if constexpr (std::is_same_v<DataType, float>) {
             const float* d_channel_data = channel_data.data();
             float* d_out = out.data();
             _beamform_impl<float>(d_channel_data, d_rx_coords_m, d_scan_coords_m, d_tx_arrivals_s, d_out,
                 n_receive_elements, n_samples, n_output_voxels, n_frames,
-                f_number, rx_start_s, sampling_freq_hz, sound_speed_m_s, modulation_freq_hz, tukey_alpha, interp_type);
+                f_number, rx_start_s, sampling_freq_hz, sound_speed_m_s, modulation_freq_hz, tukey_alpha, interp_type, stream);
+        }
+        if (wait) {
+            checkCudaErrors(cudaStreamSynchronize(stream));
         }
         return;
     }
@@ -971,8 +984,8 @@ void beamform(
     // uninitialized from the device's default memory pool and freed, stream-ordered,
     // when they go out of scope. CCCL raises that pool's release threshold, so freed
     // memory stays cached for reuse by later calls in this process.
-    // All work runs on the legacy default stream, like the kernel launches and cudaMemcpy.
-    const cuda::stream_ref stream{cudaStream_t{nullptr}};
+    // Copies, kernel, and frees all run on the caller's stream.
+    const cuda::stream_ref stream_ref{stream};
     int device_id = 0;
     checkCudaErrors(cudaGetDevice(&device_id));
     // CCCL allocates through the driver API, which needs a current context. If this is the
@@ -989,24 +1002,24 @@ void beamform(
 
     // Allocate memory only for CPU arrays
     if (channel_data.device_type() == nb::device::cpu::value) {
-        d_unique_channel_data = cuda::make_buffer<DataType>(stream, pool, channel_data.size(), cuda::no_init);
-        checkCudaErrors(cudaMemcpy(d_unique_channel_data->data(), channel_data.data(), channel_data.nbytes(), cudaMemcpyHostToDevice));
+        d_unique_channel_data = cuda::make_buffer<DataType>(stream_ref, pool, channel_data.size(), cuda::no_init);
+        checkCudaErrors(cudaMemcpyAsync(d_unique_channel_data->data(), channel_data.data(), channel_data.nbytes(), cudaMemcpyHostToDevice, stream));
     }
     if (rx_coords_m.device_type() == nb::device::cpu::value) {
-        d_unique_rx_coords_m = cuda::make_buffer<float3>(stream, pool, n_receive_elements, cuda::no_init);
-        checkCudaErrors(cudaMemcpy(d_unique_rx_coords_m->data(), rx_coords_m.data(), rx_coords_m.nbytes(), cudaMemcpyHostToDevice));
+        d_unique_rx_coords_m = cuda::make_buffer<float3>(stream_ref, pool, n_receive_elements, cuda::no_init);
+        checkCudaErrors(cudaMemcpyAsync(d_unique_rx_coords_m->data(), rx_coords_m.data(), rx_coords_m.nbytes(), cudaMemcpyHostToDevice, stream));
     }
     if (scan_coords_m.device_type() == nb::device::cpu::value) {
-        d_unique_scan_coords_m = cuda::make_buffer<float3>(stream, pool, n_output_voxels, cuda::no_init);
-        checkCudaErrors(cudaMemcpy(d_unique_scan_coords_m->data(), scan_coords_m.data(), scan_coords_m.nbytes(), cudaMemcpyHostToDevice));
+        d_unique_scan_coords_m = cuda::make_buffer<float3>(stream_ref, pool, n_output_voxels, cuda::no_init);
+        checkCudaErrors(cudaMemcpyAsync(d_unique_scan_coords_m->data(), scan_coords_m.data(), scan_coords_m.nbytes(), cudaMemcpyHostToDevice, stream));
     }
     if (tx_wave_arrivals_s.device_type() == nb::device::cpu::value) {
-        d_unique_tx_arrivals_s = cuda::make_buffer<float>(stream, pool, tx_wave_arrivals_s.size(), cuda::no_init);
-        checkCudaErrors(cudaMemcpy(d_unique_tx_arrivals_s->data(), tx_wave_arrivals_s.data(), tx_wave_arrivals_s.nbytes(), cudaMemcpyHostToDevice));
+        d_unique_tx_arrivals_s = cuda::make_buffer<float>(stream_ref, pool, tx_wave_arrivals_s.size(), cuda::no_init);
+        checkCudaErrors(cudaMemcpyAsync(d_unique_tx_arrivals_s->data(), tx_wave_arrivals_s.data(), tx_wave_arrivals_s.nbytes(), cudaMemcpyHostToDevice, stream));
     }
     if (out.device_type() == nb::device::cpu::value) {
-        d_unique_out = cuda::make_buffer<DataType>(stream, pool, out.size(), cuda::no_init);
-        checkCudaErrors(cudaMemset(d_unique_out->data(), 0, out.nbytes()));
+        d_unique_out = cuda::make_buffer<DataType>(stream_ref, pool, out.size(), cuda::no_init);
+        checkCudaErrors(cudaMemsetAsync(d_unique_out->data(), 0, out.nbytes(), stream));
     }
 
     // If the array was manually copied to GPU device memory, use the device memory pointer
@@ -1033,7 +1046,8 @@ void beamform(
             sound_speed_m_s,
             modulation_freq_hz,
             tukey_alpha,
-            interp_type
+            interp_type,
+            stream
         );
     } else if constexpr (std::is_same_v<DataType, float>) {
         _beamform_impl<float>(
@@ -1052,14 +1066,18 @@ void beamform(
             sound_speed_m_s,
             modulation_freq_hz,
             tukey_alpha,
-            interp_type
+            interp_type,
+            stream
         );
     }
 
     // Copy results back to CPU if needed
     if (out.device_type() == nb::device::cpu::value) {
-        checkCudaErrors(cudaMemcpy(out.data(), d_out, out.nbytes(), cudaMemcpyDeviceToHost));
+        checkCudaErrors(cudaMemcpyAsync(out.data(), d_out, out.nbytes(), cudaMemcpyDeviceToHost, stream));
     }
+    // Wait so CPU inputs (including temporaries from the Python wrapper) may be freed
+    // and a CPU output is complete when the call returns.
+    checkCudaErrors(cudaStreamSynchronize(stream));
 }
 
 NB_MODULE(_cuda_impl, m) {
@@ -1105,7 +1123,9 @@ NB_MODULE(_cuda_impl, m) {
         "sound_speed_m_s"_a,
         "modulation_freq_hz"_a,
         "tukey_alpha"_a = 0.5f,
-        "interp_type"_a = InterpolationType::Linear);
+        "interp_type"_a = InterpolationType::Linear,
+        "stream"_a = 0,
+        "wait"_a = true);
 
     m.def("beamform", &beamform<float>,
         "channel_data"_a.noconvert(),
@@ -1119,5 +1139,7 @@ NB_MODULE(_cuda_impl, m) {
         "sound_speed_m_s"_a,
         "modulation_freq_hz"_a = 0.0f,
         "tukey_alpha"_a = 0.5f,
-        "interp_type"_a = InterpolationType::Linear);
+        "interp_type"_a = InterpolationType::Linear,
+        "stream"_a = 0,
+        "wait"_a = true);
 }
