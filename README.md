@@ -99,7 +99,7 @@ We welcome contributions! Please see [CONTRIBUTING.md](https://github.com/Forest
 - ✅ Allow NumPy/CuPy/JAX/PyTorch inputs through Array API
 - ✅ Comprehensive error handling
 - ✅ PyPI packaging and distribution
-- ✅ Interpolation options: nearest, linear, and quadratic
+- ✅ Interpolation options: nearest and linear
 
 ### Numerically validated, but looking for feedback on API
 - ✅ Coherent compounding

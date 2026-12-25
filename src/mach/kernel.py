@@ -103,7 +103,6 @@ def beamform(  # noqa: C901
             Interpolation method for sensor data sampling. Options:
             - InterpolationType.NearestNeighbor: Nearest neighbor (fastest, lower quality)
             - InterpolationType.Linear: Linear interpolation (default, good balance)
-            - InterpolationType.Quadratic: Quadratic interpolation (higher quality, slower)
         wait:
             If True (default), return once the GPU has finished.
             If False, queue the work and return, like a CuPy or PyTorch operation.
@@ -169,19 +168,6 @@ def beamform(  # noqa: C901
         ...     f_number=1.5,
         ...     sound_speed_m_s=1540,
         ...     interp_type=InterpolationType.NearestNeighbor
-        ... )
-        >>>
-        >>> # Use quadratic interpolation for highest quality
-        >>> result_hq = beamform(
-        ...     channel_data=channel_data,
-        ...     rx_coords_m=rx_positions,
-        ...     scan_coords_m=scan_points,
-        ...     tx_wave_arrivals_s=tx_arrivals,
-        ...     rx_start_s=0.0,
-        ...     sampling_freq_hz=40e6,
-        ...     f_number=1.5,
-        ...     sound_speed_m_s=1540,
-        ...     interp_type=InterpolationType.Quadratic
         ... )
     """
 
