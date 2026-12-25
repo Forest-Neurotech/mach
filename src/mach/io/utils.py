@@ -222,9 +222,13 @@ def download_file(
         response = requests.get(url, stream=True, timeout=timeout)
         response.raise_for_status()
 
+        # Servers may omit Content-Length (e.g. chunked transfer encoding);
+        # the size and hash are verified after the download either way.
         total_size = int(response.headers.get("content-length", 0))
-        if expected_size is not None and total_size != expected_size:
+        if expected_size is not None and total_size and total_size != expected_size:
             warnings.warn(f"Server reports size {total_size}, expected {expected_size}", stacklevel=2)
+        if not total_size and expected_size is not None:
+            total_size = expected_size  # for the progress bar
 
         _download_with_progress(response, output_path, chunk_size, total_size, show_progress)
 
