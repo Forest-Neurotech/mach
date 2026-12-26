@@ -10,6 +10,7 @@ Each condition is reached the way a caller reaches it. The block size follows th
 """
 
 import sys
+import time
 import warnings
 from pathlib import Path
 
@@ -185,6 +186,43 @@ def test_any_data_range(data: str):
     scale = cp.float32(2.0**-7 if data == "huge" else 2.0**90)
     ref = beamform(channel * scale, *geometry_arrays, **case.kwargs) / scale
     assert_close(ref, beamform(channel, *geometry_arrays, **case.kwargs))
+
+
+# ---- Speed that must not depend on how the grid is stored ------------------------------------------
+
+#: Large enough that a call takes milliseconds: (geometry, sizes).
+TIMED_GRIDS = [
+    ("matrix", {"n_depth": 128, "n_elements": (32, 32), "n_lines": (48, 32)}),
+    ("linear", {"n_depth": 512, "n_lines": (257, 1)}),
+    ("sector", {"n_depth": 128, "n_elements": (32, 32), "n_lines": (49, 33)}),
+]
+
+
+def fastest_call_s(case, repeats: int = 5) -> float:
+    args = case.arrays(cp)
+    out = cp.zeros((len(args[2]), case.channel_data.shape[2]), cp.complex64)
+    times = []
+    for _ in range(repeats + 1):  # the first call warms the memory pool
+        cp.cuda.Stream.null.synchronize()
+        start = time.perf_counter()
+        beamform(*args, out=out, **case.kwargs)
+        cp.cuda.Stream.null.synchronize()
+        times.append(time.perf_counter() - start)
+    return min(times[1:])
+
+
+@pytest.mark.parametrize("point_order", ["depth_middle", "depth_slow"])
+@pytest.mark.parametrize(("geometry", "sizes"), TIMED_GRIDS)
+def test_a_grid_is_as_fast_in_any_axis_order(geometry: str, sizes: dict, point_order: str):
+    """A scan grid stored with depth as a slower axis beamforms as fast as with depth fastest.
+
+    The kernel shares work between neighbouring points, so it has to find the grid in the list of
+    points whichever axis runs fastest. When it does not, the call is over ten times slower (as it
+    is for points in no order at all), so a factor of 3 separates the two without timing noise.
+    """
+    options = {"n_frames": 128, "samples_per_step": 3.0, **sizes}
+    reference_s = fastest_call_s(make_case(geometry, point_order="depth_fast", **options))
+    assert fastest_call_s(make_case(geometry, point_order=point_order, **options)) < 3 * reference_s
 
 
 # ---- Real RF data ----------------------------------------------------------------------------------
