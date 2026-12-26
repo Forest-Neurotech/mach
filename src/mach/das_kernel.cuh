@@ -31,7 +31,8 @@
  *     cost of a third multiply per element pair and a second packed copy. Error about 1e-6.
  *
  * Generality:
- *   - any frame count: frames are padded with zeros up to a whole block, at most one block more;
+ *   - any frame count: frames are padded with zeros up to a whole block, at most one block more.
+ *     A block with 8 frames or fewer skips the padding's multiplies and never reads its memory;
  *   - any sampling rate and grid: a tile's 8 points usually read each element within one window of 8
  *     consecutive samples. When they span more, the block makes one pass per window;
  *   - any point order: the host finds the scan grid's axes from the coordinates and lays tiles along
@@ -111,29 +112,16 @@ __device__ __forceinline__ PointTaps compute_point_taps(const float3 rx_coord_m,
     return taps;
 }
 
-/** One point's row of the A operand for one window of one element. */
-struct WindowWeights {
-    uint32_t high[tc::GROUPS_PER_WINDOW];  ///< per sparsity group: the weight as half2, or zero
-    uint32_t low[tc::GROUPS_PER_WINDOW];   ///< its half-precision residual
-    uint32_t metadata;                     ///< which slot of each group the weight is in
-    bool any;                              ///< whether any tap fell in this window
-};
+/// A-operand words of one tap: the weight as half2, and its half-precision residual.
+constexpr int WORDS_PER_TAP = 2;
+constexpr int WORDS_PER_POINT = 2 * WORDS_PER_TAP;
 
-/** @brief Put a tap with complex weight `weight` at `window_offset` (0..7) of the window. */
-__device__ __forceinline__ void place_tap(WindowWeights& row, int window_offset, float2 weight) {
-    const int group = tc::sparsity_group(window_offset);
-    row.metadata = tc::set_group_slot(row.metadata, group, tc::slot_in_group(window_offset));
-    // The real output row multiplies (x_re, x_im) by (w_re, -w_im); see tc::imaginary_row for the other.
-    const tc::SplitHalf2 words = tc::split_half2(make_float2(weight.x, -weight.y));
-#pragma unroll
-    for (int g = 0; g < tc::GROUPS_PER_WINDOW; ++g) {
-        if (g == group) {
-            row.high[g] = words.high;
-            row.low[g] = words.low;
-        }
-    }
-    row.any = true;
-}
+/** What one point reads from one window of one element. */
+struct WindowWeights {
+    uint32_t words[WORDS_PER_POINT];  ///< [first tap: high, low; second tap: high, low]; zero for a tap outside the window
+    uint16_t tap_map;                 ///< where the taps are in the window (see tc::add_tap)
+    bool any;                         ///< whether a tap fell in this window
+};
 
 /**
  * @brief The part of a point's taps that falls in window `window` of its element.
@@ -144,17 +132,23 @@ __device__ __forceinline__ void place_tap(WindowWeights& row, int window_offset,
 __device__ __forceinline__ WindowWeights window_weights(const PointTaps& taps, int element_first_sample, int window, int window_start) {
     WindowWeights row;
 #pragma unroll
-    for (int g = 0; g < tc::GROUPS_PER_WINDOW; ++g) {
-        row.high[g] = 0u;
-        row.low[g] = 0u;
-    }
-    row.metadata = tc::METADATA_ALL_SLOT0;
+    for (int i = 0; i < WORDS_PER_POINT; ++i) row.words[i] = 0u;
+    row.tap_map = tc::TAP_MAP_EMPTY;
     row.any = false;
+    // The real output row multiplies (x_re, x_im) by (w_re, -w_im); see tc::imaginary_row for the other.
     if (taps.n_taps >= 1 && (taps.first_sample - element_first_sample) / tc::SAMPLES_PER_WINDOW == window) {
-        place_tap(row, taps.first_sample - window_start, taps.weight_first);
+        const tc::SplitHalf2 split = tc::split_half2(make_float2(taps.weight_first.x, -taps.weight_first.y));
+        row.words[0] = split.high;
+        row.words[1] = split.low;
+        row.tap_map = tc::add_tap(row.tap_map, taps.first_sample - window_start, tc::FIRST_TAP);
+        row.any = true;
     }
     if (taps.n_taps == 2 && (taps.first_sample + 1 - element_first_sample) / tc::SAMPLES_PER_WINDOW == window) {
-        place_tap(row, taps.first_sample + 1 - window_start, taps.weight_second);
+        const tc::SplitHalf2 split = tc::split_half2(make_float2(taps.weight_second.x, -taps.weight_second.y));
+        row.words[2] = split.high;
+        row.words[3] = split.low;
+        row.tap_map = tc::add_tap(row.tap_map, taps.first_sample + 1 - window_start, tc::SECOND_TAP);
+        row.any = true;
     }
     return row;
 }
@@ -163,20 +157,22 @@ __device__ __forceinline__ WindowWeights window_weights(const PointTaps& taps, i
 
 /// Receive elements considered per batch: each lane of a warp tests one against the block's aperture.
 constexpr int CANDIDATES_PER_BATCH = tc::WARP_SIZE;
-/// A-operand words of one (candidate, tile): [sparsity group][point].
-constexpr int WEIGHT_WORDS = tc::GROUPS_PER_WINDOW * tc::POINTS_PER_TILE;
-// One word of padding per row: the candidates write their rows at the same time, and an odd stride
-// spreads those writes over different shared-memory banks.
-constexpr int WEIGHT_ROW_STRIDE = WEIGHT_WORDS + 1;
-constexpr int METADATA_ROW_STRIDE = tc::POINTS_PER_TILE + 1;
+/** What one tile reads from one window of one candidate element: a row of the block's weight table. */
+struct WeightRow {
+    uint32_t words[tc::POINTS_PER_TILE][WORDS_PER_POINT];
+    uint16_t tap_map[tc::POINTS_PER_TILE];
+    int sample_offset;  ///< where the candidate's window starts in the packed samples (in its first tile's row)
+};
+// The candidates write their rows at the same time: an odd number of words per row spreads those
+// writes over different shared-memory banks.
+static_assert(sizeof(WeightRow) % 8 == 4, "a WeightRow must be an odd number of 4-byte words");
 
 /** Shared memory of one block of beamformKernel. */
 template<int TilesPerBlock>
 struct BlockTables {
-    uint32_t weights_high[CANDIDATES_PER_BATCH * TilesPerBlock][WEIGHT_ROW_STRIDE];
-    uint32_t weights_low[CANDIDATES_PER_BATCH * TilesPerBlock][WEIGHT_ROW_STRIDE];
-    uint32_t window_metadata[CANDIDATES_PER_BATCH * TilesPerBlock][METADATA_ROW_STRIDE];  ///< [point]
-    int sample_offset[CANDIDATES_PER_BATCH];  ///< where each candidate's window starts in the packed samples
+    // The table decides how many blocks fit on a multiprocessor at once (see Tiling::min_blocks_per_sm),
+    // so a row holds only the two taps each point has, not the A operand's four sparsity groups.
+    WeightRow weights[CANDIDATES_PER_BATCH * TilesPerBlock];  ///< [candidate][tile]
     // The next two are rebuilt by every pass. Each has two slots used alternately, so that thread 0
     // can clear the next pass's slot while the other threads still read this pass's.
     unsigned has_weights[2];                  ///< bit per candidate: some point has a tap in this window
@@ -258,9 +254,10 @@ __device__ __forceinline__ CandidatePair pop_pair(unsigned& pending) {
  *   1. Aperture test: one element per lane against the bounding box of the block's points.
  *      Elements out of reach of every point are dropped.
  *   2. Weight phase (whole block, shared by all frames): for each remaining element and each tile,
- *      one thread computes the 8 points' taps and writes them to shared memory as A-operand words.
+ *      one thread computes the 8 points' taps and writes them to the weight table in shared memory.
  *   3. Multiply phase (each warp, for its frames): elements are taken two at a time; the warp loads
- *      their samples once and runs one MMA per tile and 8 frames with them.
+ *      their samples once and, per tile, each lane takes its A-operand words from the table and the
+ *      warp runs one MMA per 8 frames.
  * Steps 2 and 3 repeat once per window of 8 samples when the block's points read an element over
  * more than one window (steep delays); usually that is once.
  *
@@ -334,8 +331,11 @@ __global__ void __launch_bounds__(Tiling::threads_per_block, Tiling::min_blocks_
     // the samples at K positions `quad` and `4 + quad`.
     const int frame_block_stride = packed_frame_block_stride(p.n_samples_padded);
     const int element_stride = (int)packed_element_stride(p.n_samples_padded, p.n_frames_padded);  // host checks it fits
-    const long long lane_offset =
-        (long long)(first_frame / SLOTS_PER_FRAME_BLOCK + row / LOADS_PER_SAMPLE) * frame_block_stride + row % LOADS_PER_SAMPLE;
+    // A lane whose frames are all padding (fewer than 8 frames) reads another lane's samples instead:
+    // its products are never written, and the padding's memory is never touched.
+    const int load_row = min(row, max(p.n_frames - first_frame, 1) - 1);
+    const long long lane_offset = (long long)(first_frame / SLOTS_PER_FRAME_BLOCK + load_row / LOADS_PER_SAMPLE) * frame_block_stride +
+                                  load_row % LOADS_PER_SAMPLE;
     const uint4* const lane_samples_high = p.samples_high + lane_offset;
     const uint4* const lane_samples_low = p.samples_low + lane_offset;
     const int lower_sample_offset = tc::window_offset_at(quad) * LOADS_PER_SAMPLE;
@@ -343,8 +343,8 @@ __global__ void __launch_bounds__(Tiling::threads_per_block, Tiling::min_blocks_
 
     /** This lane's samples of an element pair: [frame group][first: lower, upper; second: lower, upper]. */
     auto load_pair_samples = [&](uint4 (&samples)[FRAME_GROUPS][4], const uint4* lane_samples, const CandidatePair& pair) {
-        const uint4* const first = lane_samples + tables.sample_offset[pair.first];
-        const uint4* const second = lane_samples + tables.sample_offset[pair.second];
+        const uint4* const first = lane_samples + tables.weights[pair.first * TILES].sample_offset;
+        const uint4* const second = lane_samples + tables.weights[pair.second * TILES].sample_offset;
 #pragma unroll
         for (int group = 0; group < FRAME_GROUPS; ++group) {
             const int group_offset = group * FRAME_BLOCKS_PER_GROUP * frame_block_stride;
@@ -355,31 +355,40 @@ __global__ void __launch_bounds__(Tiling::threads_per_block, Tiling::min_blocks_
         }
     };
 
+    /** This lane's A-operand words of one element: point `row`'s tap in sparsity group `quad`, if it has one there. */
+    auto lane_weights = [&](const WeightRow& table_row, bool has_element, uint32_t& high, uint32_t& low, uint32_t& metadata) {
+        const uint32_t tap_map = table_row.tap_map[row];
+        const uint32_t tap = tc::tap_in_group(tap_map, quad);
+        const bool has_tap = has_element && tap != tc::NO_TAP;
+        const uint32_t* const tap_words = table_row.words[row] + (tap == tc::SECOND_TAP ? WORDS_PER_TAP : 0);
+        high = has_tap ? tap_words[0] : 0u;
+        low = has_tap ? tap_words[1] : 0u;
+        metadata = tc::window_metadata(tap_map);
+    };
+
     /** Multiply an element pair's weights with its samples, for every tile and all of this warp's frames. */
     auto multiply_pair = [&](const uint4 (&samples_high)[FRAME_GROUPS][4], const uint4 (&samples_low)[FRAME_GROUPS][4],
                              const CandidatePair& pair) {
 #pragma unroll
         for (int tile = 0; tile < TILES; ++tile) {
-            const int first_row = pair.first * TILES + tile;
-            const int second_row = pair.second * TILES + tile;
-            const int word_idx = quad * tc::POINTS_PER_TILE + row;  // [sparsity group = quad][point = row]
             tc::MmaWeights weights_high, weights_low;
-            weights_high.a[0] = tables.weights_high[first_row][word_idx];
-            weights_high.a[2] = pair.has_second ? tables.weights_high[second_row][word_idx] : 0u;
+            uint32_t metadata_first, metadata_second;
+            lane_weights(tables.weights[pair.first * TILES + tile], true, weights_high.a[0], weights_low.a[0], metadata_first);
+            lane_weights(tables.weights[pair.second * TILES + tile], pair.has_second, weights_high.a[2], weights_low.a[2],
+                         metadata_second);
             weights_high.a[1] = tc::imaginary_row(weights_high.a[0]);
             weights_high.a[3] = tc::imaginary_row(weights_high.a[2]);
-            weights_low.a[0] = tables.weights_low[first_row][word_idx];
-            weights_low.a[2] = pair.has_second ? tables.weights_low[second_row][word_idx] : 0u;
             weights_low.a[1] = tc::imaginary_row(weights_low.a[0]);
             weights_low.a[3] = tc::imaginary_row(weights_low.a[2]);
             // Even quads carry the metadata of the first element's window, odd quads the second's
-            const int metadata_row = (quad & 1) ? second_row : first_row;
-            weights_high.metadata = tc::mma_metadata(tables.window_metadata[metadata_row][row]);
+            weights_high.metadata = tc::mma_metadata((quad & 1) ? metadata_second : metadata_first);
             weights_low.metadata = weights_high.metadata;
 #pragma unroll
             for (int group = 0; group < FRAME_GROUPS; ++group) {
 #pragma unroll
                 for (int mma = 0; mma < tc::MMAS_PER_FRAME_GROUP; ++mma) {
+                    // A group's first 8 frames are its first MMA: with no more, skip the other three
+                    if (mma == 1 && p.n_frames - first_frame - group * tc::FRAMES_PER_GROUP <= tc::FRAMES_PER_MMA) break;
                     const uint32_t b0 = tc::word(samples_high[group][0], mma);
                     const uint32_t b1 = tc::word(samples_high[group][1], mma);
                     const uint32_t b2 = tc::word(samples_high[group][2], mma);
@@ -447,22 +456,19 @@ __global__ void __launch_bounds__(Tiling::threads_per_block, Tiling::min_blocks_
             const int window_start =
                 min(element_first_sample + tc::SAMPLES_PER_WINDOW * window, p.n_samples_padded - tc::SAMPLES_PER_WINDOW);
             if (in_this_pass && leads_candidate) {
-                tables.sample_offset[candidate] = element * element_stride + window_start * LOADS_PER_SAMPLE;
+                tables.weights[candidate * TILES].sample_offset = element * element_stride + window_start * LOADS_PER_SAMPLE;
                 // More than one window is rare, so the atomic almost never runs
                 if (window == 0 && element_windows > 1) atomicMax(&tables.n_windows[windows_slot], element_windows);
             }
             bool wrote_weight = false;
             if (in_this_pass) {
-                const int table_row = candidate * TILES + weight_tile;
+                WeightRow& table_row = tables.weights[candidate * TILES + weight_tile];
 #pragma unroll
                 for (int point = 0; point < tc::POINTS_PER_TILE; ++point) {
                     const WindowWeights weights = window_weights(taps[point], element_first_sample, window, window_start);
 #pragma unroll
-                    for (int group = 0; group < tc::GROUPS_PER_WINDOW; ++group) {
-                        tables.weights_high[table_row][group * tc::POINTS_PER_TILE + point] = weights.high[group];
-                        tables.weights_low[table_row][group * tc::POINTS_PER_TILE + point] = weights.low[group];
-                    }
-                    tables.window_metadata[table_row][point] = weights.metadata;
+                    for (int i = 0; i < WORDS_PER_POINT; ++i) table_row.words[point][i] = weights.words[i];
+                    table_row.tap_map[point] = weights.tap_map;
                     wrote_weight |= weights.any;
                 }
             }

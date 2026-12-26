@@ -117,7 +117,9 @@ def beamform(  # noqa: C901
             mach needs a GPU of compute capability 8.0 or newer (NVIDIA Ampere / RTX 30-series onwards).
         wait:
             If True (default), return once the GPU has finished.
-            If False, queue the work and return, like a CuPy or PyTorch operation.
+            If False, queue the beamforming and return before it finishes, like a CuPy or PyTorch operation.
+            The call still waits for work already queued on the stream: to plan the beamforming, mach
+            reads the data's range and the scan grid's layout back from the GPU.
             This requires ``out`` and every input to be GPU arrays of the same library;
             this prevents input array libraries from freeing the input arrays while the kernel uses them;
             ``out`` is then ready on that library's current stream.

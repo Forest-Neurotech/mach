@@ -35,11 +35,19 @@ struct BlockTiling {
      * Thread blocks the compiler must leave room for on one multiprocessor: it caps the kernel's
      * registers per thread at (65536 registers per SM) / threads_per_block / this.
      *
-     * Only the 4-warp, one-frame-group tiling sits near such a boundary. Left alone it compiles to
-     * about 210 registers, so two blocks fit; at 170 or fewer, three fit on GPUs whose shared memory
-     * also holds three (H100: 13% faster at 128 frames). The other tilings are far from a boundary.
+     * Blocks spend much of their time waiting for memory, so the more of them a multiprocessor
+     * holds, the faster it works, until the register cap makes the compiler spill. A block's
+     * shared memory (BlockTables) limits the count as well, so the two are kept in step. Measured
+     * on an RTX 5090 (100 KB of shared memory per SM); a GPU with more runs at least as many.
+     *   - 1 tile:  the table is 5 KB, so 20 blocks fit; uncapped the kernel takes 120 registers and
+     *     17 fit (16% slower at 1 to 4 frames);
+     *   - 2 tiles: 8 blocks (6% faster at 33 to 64 frames than uncapped);
+     *   - 4 tiles, one frame group: 3 blocks. Uncapped it takes about 170 registers, on the
+     *     boundary between 2 and 3 (H100: 13% faster at 128 frames);
+     *   - 4 tiles, two frame groups: uncapped. It needs 255 registers, and spills below that.
      */
-    static constexpr int min_blocks_per_sm = (FrameGroupsPerWarp == 1 && TilesPerBlock == 4) ? 3 : 1;
+    static constexpr int min_blocks_per_sm =
+        (TilesPerBlock == 1) ? 20 : (TilesPerBlock == 2) ? 8 : (FrameGroupsPerWarp == 1) ? 3 : 1;
 };
 
 // ---- Scan grid ------------------------------------------------------------------------------------

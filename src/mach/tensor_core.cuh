@@ -72,11 +72,25 @@ constexpr uint32_t METADATA_SLOT1 = 0xEu;
 /// Metadata of one element's window (4 groups) with every group pointing at slot 0.
 constexpr uint32_t METADATA_ALL_SLOT0 = 0x4444u;
 
-/** @brief `window_metadata` with sparsity group `group` pointing at `slot`. */
-__device__ __forceinline__ uint32_t set_group_slot(uint32_t window_metadata, int group, int slot) {
-    const uint32_t nibble = slot ? METADATA_SLOT1 : METADATA_SLOT0;
-    return (window_metadata & ~(0xFu << (4 * group))) | (nibble << (4 * group));
+// ---- A point's two taps in a window ---------------------------------------------------------------
+// A point reads two adjacent samples of an element, which are in different sparsity groups. Its
+// 16-bit "tap map" says what each group of one window holds, in 4 bits per group:
+//   bit 0:     the slot of the group's nonzero (as in the metadata);
+//   bits 1..2: which tap that is: NO_TAP, FIRST_TAP or SECOND_TAP.
+constexpr uint32_t NO_TAP = 0u, FIRST_TAP = 1u, SECOND_TAP = 2u;
+constexpr uint16_t TAP_MAP_EMPTY = 0u;
+
+/** @brief `tap_map` with `tap` (FIRST_TAP or SECOND_TAP) at `window_offset` (0..7). */
+__device__ __forceinline__ uint16_t add_tap(uint16_t tap_map, int window_offset, uint32_t tap) {
+    return (uint16_t)(tap_map | ((slot_in_group(window_offset) | (tap << 1)) << (4 * sparsity_group(window_offset))));
 }
+/** @brief Which tap sparsity group `group` holds: NO_TAP, FIRST_TAP or SECOND_TAP. */
+__device__ __forceinline__ uint32_t tap_in_group(uint32_t tap_map, int group) { return (tap_map >> (4 * group + 1)) & 3u; }
+/** @brief The window's metadata: METADATA_SLOT0 or METADATA_SLOT1 per group. */
+__device__ __forceinline__ uint32_t window_metadata(uint32_t tap_map) {
+    return METADATA_ALL_SLOT0 | ((tap_map & 0x1111u) * (METADATA_SLOT1 ^ METADATA_SLOT0));
+}
+
 /** @brief The MMA's metadata word from one element's 16-bit window metadata (same for both row halves). */
 __device__ __forceinline__ uint32_t mma_metadata(uint32_t window_metadata) {
     return window_metadata | (window_metadata << 16);

@@ -112,6 +112,16 @@ def make_stream_test_data(cp, dtype):
     return channel_data, coords, grid, arrivals
 
 
+def make_long_stream_test_data(cp, dtype):
+    """Like make_stream_test_data, with enough elements and scan points that beamforming takes a while."""
+    n_receive_elements, n_samples, n_frames, n_scan_points = 2048, 64, 2, 1 << 20
+    channel_data = cp.random.default_rng(0).standard_normal((n_receive_elements, n_samples, n_frames), dtype=cp.float32)
+    coords = cp.zeros((n_receive_elements, 3), dtype=cp.float32)
+    grid = cp.zeros((n_scan_points, 3), dtype=cp.float32)
+    grid[:, 2] = 0.02
+    return channel_data.astype(dtype), coords, grid, cp.zeros(n_scan_points, dtype=cp.float32)
+
+
 def hold_stream(cp, stream, seconds=0.5):
     """Queue a GPU busy-wait so later work on ``stream`` starts after ``seconds``."""
     spin = cp.RawKernel(
@@ -160,11 +170,14 @@ def test_beamform_without_wait_acts_like_an_operation_on_the_current_stream(stre
     """With ``wait=False``, beamform queues its work on the library's current stream and returns.
 
     The input is written on a busy stream, the current CuPy stream. beamform must run
-    after that write, return before it finishes, and be seen by the next operation on
-    the stream. float64 input also checks that the dtype conversion is ordered.
+    after that write, return before its own work finishes, and be seen by the next operation
+    on the stream. float64 input also checks that the dtype conversion is ordered.
+
+    beamform may wait for the work queued before it (it reads its inputs back to plan the
+    call), so the data are large enough that the beamforming itself is still running on return.
     """
     cp = pytest.importorskip("cupy")
-    source, coords, grid, arrivals = make_stream_test_data(cp, getattr(cp, dtype))
+    source, coords, grid, arrivals = make_long_stream_test_data(cp, getattr(cp, dtype))
     expected = beamform(source, coords, grid, arrivals, **STREAM_TEST_KWARGS)
     expected_doubled = expected * 2
     assert bool(cp.any(expected != 0))
