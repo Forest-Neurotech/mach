@@ -32,7 +32,7 @@
  *
  * Generality:
  *   - any frame count: frames are padded with zeros up to a whole block, at most one block more.
- *     A block with 8 frames or fewer skips the padding's multiplies and never reads its memory;
+ *     Padding costs nothing in units of 8 frames: those are neither read nor multiplied;
  *   - any sampling rate and grid: a tile's 8 points usually read each element within one window of 8
  *     consecutive samples. When they span more, the block makes one pass per window;
  *   - any point order: the host finds the scan grid's axes from the coordinates and lays tiles along
@@ -327,31 +327,38 @@ __global__ void __launch_bounds__(Tiling::threads_per_block, Tiling::min_blocks_
                 for (int i = 0; i < 4; ++i) sums[tile][group][mma][i] = 0.0f;
 
     // Where this lane reads the packed samples. Its B fragment is column `row` of each MMA, which is
-    // slots 4 * row .. 4 * row + 3 of the frame group: one load. Of each element's window it holds
-    // the samples at K positions `quad` and `4 + quad`.
-    const int frame_block_stride = packed_frame_block_stride(p.n_samples_padded);
+    // word `row` of the MMA's frame block. Of each element's window it holds the samples at K
+    // positions `quad` and `4 + quad`.
+    const long long frame_block_words = (long long)packed_frame_block_stride(p.n_samples_padded) * SLOTS_PER_LOAD;
     const int element_stride = (int)packed_element_stride(p.n_samples_padded, p.n_frames_padded);  // host checks it fits
-    // A lane whose frames are all padding (fewer than 8 frames) reads another lane's samples instead:
-    // its products are never written, and the padding's memory is never touched.
-    const int load_row = min(row, max(p.n_frames - first_frame, 1) - 1);
-    const long long lane_offset = (long long)(first_frame / SLOTS_PER_FRAME_BLOCK + load_row / LOADS_PER_SAMPLE) * frame_block_stride +
-                                  load_row % LOADS_PER_SAMPLE;
-    const uint4* const lane_samples_high = p.samples_high + lane_offset;
-    const uint4* const lane_samples_low = p.samples_low + lane_offset;
-    const int lower_sample_offset = tc::window_offset_at(quad) * LOADS_PER_SAMPLE;
-    const int upper_sample_offset = tc::window_offset_at(tc::GROUPS_PER_WINDOW + quad) * LOADS_PER_SAMPLE;
+    const long long lane_offset = (first_frame / tc::FRAMES_PER_MMA) * frame_block_words + row;
+    const uint32_t* const lane_samples_high = reinterpret_cast<const uint32_t*>(p.samples_high) + lane_offset;
+    const uint32_t* const lane_samples_low = reinterpret_cast<const uint32_t*>(p.samples_low) + lane_offset;
+    const int lower_sample_offset = tc::window_offset_at(quad) * tc::FRAMES_PER_MMA;
+    const int upper_sample_offset = tc::window_offset_at(tc::GROUPS_PER_WINDOW + quad) * tc::FRAMES_PER_MMA;
+    // Frame blocks past the last frame are padding, and neither read nor multiplied. They come last,
+    // so a group stops at its first one. A group's first block is not tested: the test would cost
+    // full blocks 4%, and only the unused groups of a call's last warp are spared by it.
+    auto is_padding = [&](int group, int mma) {
+        return mma > 0 && first_frame + (group * tc::MMAS_PER_FRAME_GROUP + mma) * tc::FRAMES_PER_MMA >= p.n_frames;
+    };
 
-    /** This lane's samples of an element pair: [frame group][first: lower, upper; second: lower, upper]. */
-    auto load_pair_samples = [&](uint4 (&samples)[FRAME_GROUPS][4], const uint4* lane_samples, const CandidatePair& pair) {
-        const uint4* const first = lane_samples + tables.weights[pair.first * TILES].sample_offset;
-        const uint4* const second = lane_samples + tables.weights[pair.second * TILES].sample_offset;
+    /** This lane's samples of an element pair: [frame group][mma][first: lower, upper; second: lower, upper]. */
+    auto load_pair_samples = [&](uint32_t (&samples)[FRAME_GROUPS][tc::MMAS_PER_FRAME_GROUP][4], const uint32_t* lane_samples,
+                                 const CandidatePair& pair) {
+        const uint32_t* const first = lane_samples + (long long)tables.weights[pair.first * TILES].sample_offset * SLOTS_PER_LOAD;
+        const uint32_t* const second = lane_samples + (long long)tables.weights[pair.second * TILES].sample_offset * SLOTS_PER_LOAD;
 #pragma unroll
         for (int group = 0; group < FRAME_GROUPS; ++group) {
-            const int group_offset = group * FRAME_BLOCKS_PER_GROUP * frame_block_stride;
-            samples[group][0] = __ldg(first + group_offset + lower_sample_offset);
-            samples[group][1] = __ldg(first + group_offset + upper_sample_offset);
-            samples[group][2] = __ldg(second + group_offset + lower_sample_offset);
-            samples[group][3] = __ldg(second + group_offset + upper_sample_offset);
+#pragma unroll
+            for (int mma = 0; mma < tc::MMAS_PER_FRAME_GROUP; ++mma) {
+                if (is_padding(group, mma)) break;
+                const long long block_offset = (group * tc::MMAS_PER_FRAME_GROUP + mma) * frame_block_words;
+                samples[group][mma][0] = __ldg(first + block_offset + lower_sample_offset);
+                samples[group][mma][1] = __ldg(first + block_offset + upper_sample_offset);
+                samples[group][mma][2] = __ldg(second + block_offset + lower_sample_offset);
+                samples[group][mma][3] = __ldg(second + block_offset + upper_sample_offset);
+            }
         }
     };
 
@@ -367,8 +374,8 @@ __global__ void __launch_bounds__(Tiling::threads_per_block, Tiling::min_blocks_
     };
 
     /** Multiply an element pair's weights with its samples, for every tile and all of this warp's frames. */
-    auto multiply_pair = [&](const uint4 (&samples_high)[FRAME_GROUPS][4], const uint4 (&samples_low)[FRAME_GROUPS][4],
-                             const CandidatePair& pair) {
+    auto multiply_pair = [&](const uint32_t (&samples_high)[FRAME_GROUPS][tc::MMAS_PER_FRAME_GROUP][4],
+                             const uint32_t (&samples_low)[FRAME_GROUPS][tc::MMAS_PER_FRAME_GROUP][4], const CandidatePair& pair) {
 #pragma unroll
         for (int tile = 0; tile < TILES; ++tile) {
             tc::MmaWeights weights_high, weights_low;
@@ -387,12 +394,9 @@ __global__ void __launch_bounds__(Tiling::threads_per_block, Tiling::min_blocks_
             for (int group = 0; group < FRAME_GROUPS; ++group) {
 #pragma unroll
                 for (int mma = 0; mma < tc::MMAS_PER_FRAME_GROUP; ++mma) {
-                    // A group's first 8 frames are its first MMA: with no more, skip the other three
-                    if (mma == 1 && p.n_frames - first_frame - group * tc::FRAMES_PER_GROUP <= tc::FRAMES_PER_MMA) break;
-                    const uint32_t b0 = tc::word(samples_high[group][0], mma);
-                    const uint32_t b1 = tc::word(samples_high[group][1], mma);
-                    const uint32_t b2 = tc::word(samples_high[group][2], mma);
-                    const uint32_t b3 = tc::word(samples_high[group][3], mma);
+                    if (is_padding(group, mma)) break;
+                    const uint32_t b0 = samples_high[group][mma][0], b1 = samples_high[group][mma][1];
+                    const uint32_t b2 = samples_high[group][mma][2], b3 = samples_high[group][mma][3];
                     // The tensor core's own FP32 accumulate truncates on every add, which over
                     // thousands of elements leaves a ~1e-4 relative bias. So each pair's products
                     // start from zero (smallest terms first) and are added to `sums` with IEEE rounding.
@@ -400,8 +404,8 @@ __global__ void __launch_bounds__(Tiling::threads_per_block, Tiling::min_blocks_
                     tc::mma_sparse(products, weights_low, b0, b1, b2, b3);  // weight residual x data
                     if constexpr (SplitData) {
                         tc::mma_sparse_add(products, weights_high,           // weight x data residual
-                                           tc::word(samples_low[group][0], mma), tc::word(samples_low[group][1], mma),
-                                           tc::word(samples_low[group][2], mma), tc::word(samples_low[group][3], mma));
+                                           samples_low[group][mma][0], samples_low[group][mma][1],
+                                           samples_low[group][mma][2], samples_low[group][mma][3]);
                     }
                     tc::mma_sparse_add(products, weights_high, b0, b1, b2, b3);  // weight x data
 #pragma unroll
@@ -487,7 +491,7 @@ __global__ void __launch_bounds__(Tiling::threads_per_block, Tiling::min_blocks_
 
             // ---- 3. Multiply phase ----------------------------------------------------------------
             if (pending && warp_has_frames) {
-                uint4 samples_high[FRAME_GROUPS][4], samples_low[FRAME_GROUPS][4];
+                uint32_t samples_high[FRAME_GROUPS][tc::MMAS_PER_FRAME_GROUP][4], samples_low[FRAME_GROUPS][tc::MMAS_PER_FRAME_GROUP][4];
                 while (pending) {
                     const CandidatePair pair = pop_pair(pending);
                     load_pair_samples(samples_high, lane_samples_high, pair);
@@ -512,10 +516,9 @@ __global__ void __launch_bounds__(Tiling::threads_per_block, Tiling::min_blocks_
         for (int group = 0; group < FRAME_GROUPS; ++group) {
 #pragma unroll
             for (int mma = 0; mma < tc::MMAS_PER_FRAME_GROUP; ++mma) {
-                const int mma_first_frame = first_frame + group * tc::FRAMES_PER_GROUP + mma * tc::FRAMES_PER_MMA;
 #pragma unroll
                 for (int column = 0; column < 2; ++column) {
-                    const int frame_idx = mma_first_frame + 2 * quad + column;
+                    const int frame_idx = first_frame + (group * tc::MMAS_PER_FRAME_GROUP + mma) * tc::FRAMES_PER_MMA + 2 * quad + column;
                     // The pair's two components; an odd RF frame count leaves the last pair without its second
                     const int component0 = 2 * frame_idx, component1 = 2 * frame_idx + 1;
                     if (component0 < p.n_components) {

@@ -62,9 +62,7 @@ __global__ void packSamplesKernel(const float* __restrict__ channel_data, uint4*
     uint32_t high[SLOTS_PER_FRAME_BLOCK], low[SLOTS_PER_FRAME_BLOCK];
 #pragma unroll
     for (int i = 0; i < SLOTS_PER_FRAME_BLOCK; ++i) {
-        const int slot = frame_block * SLOTS_PER_FRAME_BLOCK + i;
-        const int group_first_frame = slot / tc::FRAMES_PER_GROUP * tc::FRAMES_PER_GROUP;
-        const int frame_idx = group_first_frame + tc::frame_in_slot(slot % tc::FRAMES_PER_GROUP);
+        const int frame_idx = frame_block * SLOTS_PER_FRAME_BLOCK + i;
         float2 value = make_float2(0.0f, 0.0f);
         if (sample_idx < n_samples) {
             const int component0 = 2 * frame_idx, component1 = 2 * frame_idx + 1;

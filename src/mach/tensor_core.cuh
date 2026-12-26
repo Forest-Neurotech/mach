@@ -96,22 +96,9 @@ __device__ __forceinline__ uint32_t mma_metadata(uint32_t window_metadata) {
     return window_metadata | (window_metadata << 16);
 }
 
-// ---- Frame order --------------------------------------------------------------------------------
-// The packed samples store a group of 32 frames so that one lane's 16-byte load is its column of
-// four MMAs: slot 4 * column + mma holds frame 8 * mma + column.
-/** @brief Frame (0..31, within its group) stored in `slot` (0..31) of the packed samples. */
-__host__ __device__ __forceinline__ int frame_in_slot(int slot) {
-    return FRAMES_PER_MMA * (slot % MMAS_PER_FRAME_GROUP) + slot / MMAS_PER_FRAME_GROUP;
-}
-
 // ---- Half-precision words -----------------------------------------------------------------------
 /** @brief The 32 bits of a half2. */
 __device__ __forceinline__ uint32_t half2_bits(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
-
-/** @brief Word `i` (0..3) of a 16-byte load. */
-__device__ __forceinline__ uint32_t word(const uint4& v, int i) {
-    return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w;
-}
 
 /** A value as two half-precision words: `high` is the value rounded, `low` the rounding residual. */
 struct SplitHalf2 {

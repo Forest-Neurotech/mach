@@ -118,14 +118,14 @@ __device__ __forceinline__ long long block_point_index(const TileAxes& axes, con
 // ---- Packed samples -------------------------------------------------------------------------------
 //
 // The kernel reads the channel data from a half-precision copy made once per call:
-//   half2 [element][frame block][sample][8 slots]
-// A frame block is 8 frame slots; the slots of a group of 32 frames are ordered by tc::frame_in_slot
-// so that a lane fetches its frames of four MMAs with one 16-byte load. Frames past the last one and
-// samples past the record are zero. The copy is addressed in 16-byte loads (uint4 = 4 slots).
+//   half2 [element][frame block][sample][8 frames]
+// A frame block is 8 consecutive frames, the columns of one MMA; a lane reads its column of a sample
+// as one 32-bit word. Blocks rather than frames are the outer dimension so that a window of samples
+// of one block is contiguous. Frames past the last one and samples past the record are zero. The
+// copy is written and sized in 16-byte loads (uint4 = 4 frames).
 constexpr int SLOTS_PER_FRAME_BLOCK = 8;
-constexpr int SLOTS_PER_LOAD = 4;
+constexpr int SLOTS_PER_LOAD = 4;  ///< a slot is one frame's half2: a 32-bit word
 constexpr int LOADS_PER_SAMPLE = SLOTS_PER_FRAME_BLOCK / SLOTS_PER_LOAD;
-constexpr int FRAME_BLOCKS_PER_GROUP = tc::FRAMES_PER_GROUP / SLOTS_PER_FRAME_BLOCK;
 
 /** @brief Loads between consecutive frame blocks of one element. */
 __host__ __device__ __forceinline__ int packed_frame_block_stride(int n_samples_padded) {
