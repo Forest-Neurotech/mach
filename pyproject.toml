@@ -129,7 +129,8 @@ known_first_party = [
     "mach",
 ]
 extend_exclude = [
-    "docs"
+    "docs",
+    "tools",
 ]
 
 [tool.deptry.package_module_name_map]

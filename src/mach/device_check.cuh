@@ -1,14 +1,16 @@
 /**
  * @file device_check.cuh
- * @brief Import-time checks of the CUDA driver and the GPU's compute capability. They warn through
- * Python and never raise on their own.
+ * @brief Checks of the CUDA driver and the GPU's compute capability: warnings through Python at
+ * import time, and requireSupportedDevice, which raises when a call reaches an unsupported GPU.
  */
 #pragma once
 
 #include <sstream>
+#include <stdexcept>
 #include <string>
 
 #include <cuda_runtime.h>
+#include <helper_cuda.h>
 
 #include <nanobind/nanobind.h>
 
@@ -17,7 +19,7 @@ namespace nb = nanobind;
 /**
  * @brief Whether this module contains a native cubin (SASS) that can run on a GPU
  *
- * MACH_CUDA_SASS_ARCHS is the CMAKE_CUDA_ARCHITECTURES list as a string (e.g. "75 80 ... 120").
+ * MACH_CUDA_SASS_ARCHS is the CMAKE_CUDA_ARCHITECTURES list as a string (e.g. "80 86 ... 120").
  * A cubin for sm_XY runs on any GPU with the same major version X and minor >= Y.
  */
 #ifndef MACH_CUDA_SASS_ARCHS
@@ -101,6 +103,26 @@ static void checkCudaDriverCompatibility() {
     }
 }
 
+// Minimum compute capability (Ampere): the oldest architecture in CMAKE_CUDA_ARCHITECTURES, and the
+// first with the sparse tensor-core multiply that beamformKernel uses.
+constexpr int MIN_COMPUTE_CAPABILITY_MAJOR = 8;
+
+/**
+ * @brief Raise if the current device is older than the minimum compute capability
+ */
+static void requireSupportedDevice() {
+    int device_id = 0, major = 0, minor = 0;
+    checkCudaErrors(cudaGetDevice(&device_id));
+    checkCudaErrors(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_id));
+    checkCudaErrors(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device_id));
+    if (major < MIN_COMPUTE_CAPABILITY_MAJOR) {
+        throw std::runtime_error(
+            "Error: mach requires a GPU of compute capability " + std::to_string(MIN_COMPUTE_CAPABILITY_MAJOR) +
+            ".0 or newer (NVIDIA Ampere / RTX 30-series onwards), but the current device has " +
+            std::to_string(major) + "." + std::to_string(minor) + ".");
+    }
+}
+
 /**
  * @brief Check compute capability and warn if too old
  *
@@ -109,8 +131,8 @@ static void checkCudaDriverCompatibility() {
  */
 static void checkComputeCapability() {
     // Minimum compute capability we compiled for (adjust based on your CMAKE_CUDA_ARCHITECTURES)
-    constexpr int MIN_CC_MAJOR = 7;  // Based on CMAKE_CUDA_ARCHITECTURES 75
-    constexpr int MIN_CC_MINOR = 5;
+    constexpr int MIN_CC_MAJOR = MIN_COMPUTE_CAPABILITY_MAJOR;
+    constexpr int MIN_CC_MINOR = 0;
 
     int deviceCount = 0;
     if (cudaGetDeviceCount(&deviceCount) != cudaSuccess || deviceCount == 0) {

@@ -16,6 +16,13 @@ NearestNeighbor: InterpolationType = InterpolationType.NearestNeighbor
 
 Linear: InterpolationType = InterpolationType.Linear
 
+class Precision(enum.Enum):
+    FP16 = 0
+    """Channel data in half precision (default; exact for integers of up to 12 bits)"""
+
+    FP32 = 1
+    """Channel data with their rounding residuals (about 1.5x the run time)"""
+
 @overload
 def beamform(
     channel_data: Annotated[ArrayLike, dict(dtype="complex64", shape=(None, None, None), order="C", writable=False)],
@@ -30,6 +37,7 @@ def beamform(
     modulation_freq_hz: float,
     tukey_alpha: float = 0.5,
     interp_type: InterpolationType = InterpolationType.Linear,
+    precision: Precision = Precision.FP16,
     stream: int = 0,
     wait: bool = True,
 ) -> None: ...
@@ -47,6 +55,7 @@ def beamform(
     modulation_freq_hz: float = 0.0,
     tukey_alpha: float = 0.5,
     interp_type: InterpolationType = InterpolationType.Linear,
+    precision: Precision = Precision.FP16,
     stream: int = 0,
     wait: bool = True,
 ) -> None: ...

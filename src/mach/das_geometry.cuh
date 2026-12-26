@@ -2,7 +2,7 @@
  * @file das_geometry.cuh
  * @brief Delay-and-sum geometry: the delay and apodization weight of one receive element at one voxel.
  *
- * Device functions only. Nothing here reads channel data.
+ * Device functions only. Nothing here reads channel data or knows about tensor cores.
  */
 #pragma once
 
@@ -58,6 +58,48 @@ static __device__ __forceinline__ float tukey_apod_weight(float r_norm, float al
     const float r_norm_mirror = 1.0f - r_norm;
     const float weight = 0.5f - 0.5f * cosf(PI * r_norm_mirror / alpha);
     return weight;
+}
+
+/**
+ * @brief The sample that nearest neighbor interpolation at sample_idx reads
+ *
+ * @param sample_idx Floating point sample index
+ * @param n_samples Number of samples per element
+ * @param[out] sample_idx_round The sample to read (undefined if the return value is false)
+ * @return Whether the sample is within bounds
+ */
+__device__ __forceinline__ bool nearest_sample_index(float sample_idx, uint32_t n_samples, unsigned int& sample_idx_round) {
+    if ((sample_idx < -0.5f) || (sample_idx > (n_samples - 0.5f))) {
+        return false;
+    }
+    // Round to nearest; n_samples - 0.5 itself can round up to n_samples
+    sample_idx_round = min(__float2uint_rn(sample_idx), n_samples - 1);
+    return true;
+}
+
+/** @brief The two samples that linear interpolation reads, and the weight of the second */
+struct LinearTaps {
+    unsigned int sample_idx_floor;
+    unsigned int sample_idx_ceil;  ///< equal to sample_idx_floor when sample_idx is a whole number
+    float lerp_alpha;
+};
+
+/**
+ * @brief The samples that linear interpolation at sample_idx reads
+ *
+ * @param sample_idx Floating point sample index
+ * @param n_samples Number of samples per element
+ * @param[out] taps The samples and the interpolation weight (undefined if the return value is false)
+ * @return Whether the samples are within bounds
+ */
+__device__ __forceinline__ bool linear_sample_taps(float sample_idx, uint32_t n_samples, LinearTaps& taps) {
+    if ((sample_idx < 0.0f) || (sample_idx > (n_samples - 1))) {
+        return false;
+    }
+    taps.sample_idx_floor = __float2uint_rd(sample_idx);
+    taps.sample_idx_ceil = __float2uint_ru(sample_idx);
+    taps.lerp_alpha = sample_idx - (float)taps.sample_idx_floor;
+    return true;
 }
 
 /**
